@@ -197,8 +197,8 @@ DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("alidns", "https://dns.alidns.com/resolve"),
 )
 
-QUERY_TIMEOUT = 10.0
-RESOLVE_BUDGET = 30.0
+QUERY_TIMEOUT = 6.0
+RESOLVE_BUDGET = 8.0
 
 
 class DnsError(RuntimeError):
@@ -635,6 +635,21 @@ def _unserving_free(ips: list[str], results: list[ProbeResult]) -> list[str]:
     return [ip for ip in ips if ip not in bad]
 
 
+def _neighbor_ips(ip: str) -> list[str]:
+    """GitHub 的静态资源走 185.199.108~111 这四条边，同尾号可直接互换。
+
+    某一条被挡时，另外三条往往还通，先拿来一起试。
+    """
+    parts = ip.split(".")
+    if len(parts) != 4 or parts[0] != "185" or parts[1] != "199":
+        return []
+    return [
+        f"185.199.{octet}.{parts[3]}"
+        for octet in ("108", "109", "110", "111")
+        if octet != parts[2]
+    ]
+
+
 def _is_ip_literal(host: str) -> bool:
     try:
         ipaddress.ip_address(host)
@@ -680,29 +695,6 @@ class IpResolver:
         if not host or not ip or _is_ip_literal(host):
             return
         self.cache.promote(host, ip)
-
-    def spare_ips(self, host: str, *, limit: int = 4) -> list[str]:
-        """候选之外的备用地址（仅供探测参考，隧道不直接使用未校验的地址）。"""
-        host = (host or "").strip().lower().rstrip(".")
-        if not host or _is_ip_literal(host) or not config.is_github_host(host):
-            return []
-
-        skip: set[str] = set()
-        entry = self.cache.get(host)
-        if entry is not None:
-            skip.add(entry.ip)
-            skip.update(entry.candidates)
-        return self._fallback_ips(host, exclude=skip)[: max(0, limit)]
-
-    def refresh_soon(self, host: str) -> None:
-        host = (host or "").strip().lower().rstrip(".")
-        if not host or not config.is_github_host(host):
-            return
-        now = time.monotonic()
-        if now - self._reprobe_at.get(host, 0.0) < REPROBE_COOLDOWN:
-            return
-        self._reprobe_at[host] = now
-        self._spawn(self._refresh_quietly(host))
 
     def mode_for(self, host: str) -> str:
         host = (host or "").strip().lower().rstrip(".")
@@ -972,6 +964,13 @@ class IpResolver:
             self.log(f"{host} 解析失败（{dns_failure}），转向官方 /32 兜底")
             mapping = {}
         ips = list(mapping)
+        for ip in list(ips):
+            for neighbor in _neighbor_ips(ip):
+                if neighbor not in ips:
+                    ips.append(neighbor)
+        for ip in config.STATIC_FALLBACK_IPS.get(host, ()):
+            if ip not in ips:
+                ips.append(ip)
         sample_count = samples or config.PROBE_SAMPLES
 
         results = (

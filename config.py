@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 
 def _state_home() -> Path:
@@ -25,11 +25,10 @@ DEFAULT_PORT = 7801
 MAX_HEADER = 64 * 1024
 
 # 握手套件拆分：按服务名整段匹配的拦截在看到完整域名之前就会放行
-EVASION_MODES = ("split", "deep")
+EVASION_MODES = ("split", "deep", "multi")
 FRAG_DELAY_MS = (8, 22)
 FRAG_PROBE_LIMIT = 6
 FRAG_HELLO_LIMIT = 32 * 1024
-FRAG_HELLO_TIMEOUT = 6.0
 
 DOMAIN_GROUPS: dict[str, list[str]] = {
     "网页": [
@@ -55,6 +54,23 @@ DOMAIN_GROUPS: dict[str, list[str]] = {
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com",
     ],
+}
+
+# 少数网络会把解析出来的地址整段挡掉，这几条 GitHub 自己的老地址
+# 常常还能通，只作为额外候选，最终仍要经过试用与内容校验
+STATIC_FALLBACK_IPS: dict[str, tuple[str, ...]] = {
+    "github.com": (
+        "140.82.112.3",
+        "140.82.112.4",
+        "140.82.113.3",
+        "140.82.114.3",
+        "140.82.121.3",
+    ),
+    "api.github.com": (
+        "140.82.112.6",
+        "140.82.113.6",
+        "140.82.114.6",
+    ),
 }
 
 GITHUB_SUFFIXES = (

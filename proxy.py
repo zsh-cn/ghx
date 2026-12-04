@@ -23,9 +23,15 @@ ATTEMPT_TIMEOUT = 2.2
 RACE_TIMEOUT = 4.0
 RACE_WIDTH = 3
 TUNNEL_BUDGET = 12.0
-REFRESH_WAIT = 7.0
+REFRESH_WAIT = 4.5
 HELLO_WAIT = 1.5
 TLS_SERVER_FIRST = (0x16, 0x14)
+
+# 服务端首个回包至少要收到这么多，并且在安静下来之后才算这条隧道真的通了。
+# 只有 ServerHello 就没了（被中途切断）的情况要当作失败换地址，不能让浏览器干等。
+FLIGHT_MIN = 2048
+FLIGHT_MAX = 16 * 1024
+FLIGHT_QUIET = 0.18
 
 
 @dataclass
@@ -240,13 +246,11 @@ class ProxyServer:
 
     def _attempt_plan(self, host: str, candidates: list[str]) -> list[tuple[str, str]]:
         preferred = self.resolver.mode_for(host)
-        alt = "deep" if preferred != "deep" else "split"
-        plan: list[tuple[str, str]] = [(candidates[0], preferred)]
-        plan.append((candidates[0], alt))
-        for ip in candidates[1:]:
+        alts = [m for m in ("deep", "multi", "split", "direct") if m != preferred]
+        plan: list[tuple[str, str]] = [(candidates[0], preferred), (candidates[0], alts[0])]
+        for index, ip in enumerate(candidates[1:]):
             plan.append((ip, preferred))
-        for ip in candidates[1:]:
-            plan.append((ip, alt))
+            plan.append((ip, alts[(index + 1) % len(alts)]))
         return plan
 
     async def _open_tls(
@@ -263,9 +267,10 @@ class ProxyServer:
         """
         hello = payload[:hello_len]
         tail = payload[hello_len:]
-        deadline = time.monotonic() + TUNNEL_BUDGET
 
         candidates = await self.resolver.candidates(host)
+        # 预算从拿到候选地址之后才开始算，否则冷启动的探测会把重试时间吃光
+        deadline = time.monotonic() + TUNNEL_BUDGET
         plan = self._attempt_plan(host, candidates) if candidates else []
         flaky = self.resolver.is_flaky(host)
         if flaky and plan:
@@ -397,7 +402,7 @@ class ProxyServer:
                 self._send_hello(box, ip, port, hello, tail, mode), timeout
             )
             writer = box.get("writer")
-            if first and first[0] in TLS_SERVER_FIRST and writer is not None:
+            if first and writer is not None:
                 keep = True
                 return ip, (box["reader"], writer), first, mode
             return None
@@ -428,7 +433,25 @@ class ProxyServer:
         if tail:
             writer.write(tail)
             await writer.drain()
-        return await reader.read(4096)
+
+        first = await reader.read(8192)
+        if not first or first[0] not in TLS_SERVER_FIRST:
+            return b""
+        if len(first) >= FLIGHT_MIN:
+            return first
+
+        buf = bytearray(first)
+        while len(buf) < FLIGHT_MAX:
+            try:
+                more = await asyncio.wait_for(reader.read(8192), FLIGHT_QUIET)
+            except asyncio.TimeoutError:
+                break
+            except OSError:
+                return b""
+            if not more:
+                return b""
+            buf += more
+        return bytes(buf)
 
     async def _do_plain(
         self,
