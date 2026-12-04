@@ -122,7 +122,7 @@ class ProxyRunner(threading.Thread):
 
     async def _main(self) -> None:
         cache = Cache()
-        self.resolver = IpResolver(cache)
+        self.resolver = IpResolver(cache, on_mode=self._on_mode)
         self.server = ProxyServer(self.resolver, host="127.0.0.1", port=self.port)
         host, port = await self.server.start()
         self.port = port
@@ -144,6 +144,9 @@ class ProxyRunner(threading.Thread):
             await self._stop_event.wait()
         finally:
             await self._shutdown(cache)
+
+    def _on_mode(self, host: str, mode: str) -> None:
+        self.bus.put(("evasion", (host, mode)))
 
     async def _shutdown(self, cache: Cache) -> None:
         task = self._rest_task
@@ -276,6 +279,7 @@ class GhxApp(tk.Tk):
 
         self._git_snapshot: dict | None = None
         self._active_port = config.DEFAULT_PORT
+        self._evasion: set[str] = set()
 
         self._setup_style()
         self._build_header()
@@ -307,6 +311,10 @@ class GhxApp(tk.Tk):
         bar = ttk.Frame(self, padding=(16, 12, 16, 8))
         bar.pack(fill="x")
         ttk.Label(bar, text="GitHub 加速器", style="Title.TLabel").pack(side="left")
+        self._mode_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._mode_var, style="Sub.TLabel").pack(
+            side="right", anchor="s", pady=(0, 4)
+        )
 
     def _build_body(self) -> None:
         body = ttk.Frame(self, padding=(16, 0, 16, 14))
@@ -396,6 +404,8 @@ class GhxApp(tk.Tk):
         self._boost_pending = True
         self._usage_mark = (0, 0, 0)
         self._usage_server = None
+        self._evasion.clear()
+        self._mode_var.set("")
 
         self.proxy = ProxyRunner(port, self.bus)
         self.proxy.start()
@@ -566,6 +576,8 @@ class GhxApp(tk.Tk):
             self._restore_system_proxy()
             self._restore_git_proxy()
             self._boost_pending = False
+            self._evasion.clear()
+            self._mode_var.set("")
             self._set_boost_state("idle")
 
     def _on_warmup(self, payload) -> None:
@@ -575,6 +587,17 @@ class GhxApp(tk.Tk):
         canvas = getattr(self, "boost_canvas", None)
         if canvas is not None:
             canvas.itemconfigure(self._sub_id, text=f"优选 {done}/{total}")
+
+    def _on_evasion(self, payload) -> None:
+        host, mode = payload
+        if mode == "direct":
+            self._evasion.discard(host)
+        else:
+            self._evasion.add(host)
+        if self._evasion:
+            self._mode_var.set(f"{len(self._evasion)} 个服务已拆分握手")
+        else:
+            self._mode_var.set("")
 
     def _refresh_usage(self) -> None:
         if not self.usage_vars:
@@ -613,6 +636,8 @@ class GhxApp(tk.Tk):
                     self._on_proxy_state(payload)
                 elif kind == "warmup":
                     self._on_warmup(payload)
+                elif kind == "evasion":
+                    self._on_evasion(payload)
         except queue.Empty:
             pass
         self.after(80, self._drain)

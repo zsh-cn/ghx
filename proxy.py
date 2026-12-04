@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+import config
+import tlsfrag
 from config import GITHUB_SUFFIXES, MAX_HEADER
 from net import IpResolver, all_domains
 
@@ -13,6 +15,7 @@ BUF_SIZE = 64 * 1024
 CONNECT_TIMEOUT = 4.0
 HEADER_TIMEOUT = 30.0
 STOP_TIMEOUT = 2.0
+TUNNEL_ABORT_WINDOW = 3.5
 CRLF = b"\r\n"
 
 
@@ -146,8 +149,61 @@ class ProxyServer:
 
         self._log(f"→ {host}:{port} via {ip} ({elapsed:.0f} ms)")
 
-        await self._pump_both(reader, writer, upstream[0], upstream[1])
+        sent = 0
+        received = 0
+        try:
+            mode = self.resolver.mode_for(host) if port == 443 else "direct"
+            if mode != "direct":
+                sent += await self._forward_hello(reader, upstream[1], mode)
+            more_sent, received = await self._pump_both(
+                reader, writer, upstream[0], upstream[1]
+            )
+            sent += more_sent
+        except BaseException:
+            self._release(upstream[1])
+            raise
+
+        # 客户端发了东西、对端一个字节都没回：典型的握手中断
+        if sent and not received and (time.perf_counter() - started) < TUNNEL_ABORT_WINDOW:
+            self.resolver.handshake_failure(host, ip)
         return upstream[1]
+
+    async def _forward_hello(
+        self, reader: asyncio.StreamReader, upstream: asyncio.StreamWriter, mode: str
+    ) -> int:
+        """把客户端的第一份握手包按策略拆开再发，其余字节原样转发。"""
+        buf = bytearray()
+        info: tlsfrag.Hello | None = None
+        while len(buf) < config.FRAG_HELLO_LIMIT:
+            try:
+                chunk = await asyncio.wait_for(reader.read(4096), config.FRAG_HELLO_TIMEOUT)
+            except (asyncio.TimeoutError, OSError):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) < 5:
+                continue
+            info = tlsfrag.parse_client_hello(bytes(buf))
+            if info is None or info.complete(len(buf)):
+                break
+
+        if not buf:
+            return 0
+
+        data = bytes(buf)
+        self.stats.bytes_up += len(data)
+        if info is None or not info.complete(len(data)):
+            upstream.write(data)
+            await upstream.drain()
+            return len(data)
+
+        head, tail = data[:info.total], data[info.total:]
+        await tlsfrag.send_chunks(upstream, tlsfrag.plan(head, mode))
+        if tail:
+            upstream.write(tail)
+            await upstream.drain()
+        return len(data)
 
     async def _do_plain(
         self,
@@ -247,11 +303,12 @@ class ProxyServer:
         client_writer: asyncio.StreamWriter,
         upstream_reader: asyncio.StreamReader,
         upstream_writer: asyncio.StreamWriter,
-    ) -> None:
-        await asyncio.gather(
+    ) -> int:
+        counts = await asyncio.gather(
             self._pump(client_reader, upstream_writer, upload=True),
             self._pump(upstream_reader, client_writer, upload=False),
         )
+        return sum(counts)
 
     async def _pump(
         self,
@@ -259,12 +316,14 @@ class ProxyServer:
         dst: asyncio.StreamWriter,
         *,
         upload: bool,
-    ) -> None:
+    ) -> int:
+        moved = 0
         try:
             while not self._closing:
                 chunk = await src.read(BUF_SIZE)
                 if not chunk:
                     break
+                moved += len(chunk)
                 if upload:
                     self.stats.bytes_up += len(chunk)
                 else:
@@ -277,6 +336,7 @@ class ProxyServer:
             with contextlib.suppress(Exception):
                 if dst.can_write_eof():
                     dst.write_eof()
+        return moved
 
     def _release(self, writer: asyncio.StreamWriter) -> None:
         self._writers.discard(writer)

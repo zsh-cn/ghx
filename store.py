@@ -8,7 +8,7 @@ from pathlib import Path
 
 import config
 
-CACHE_VERSION = 2
+CACHE_VERSION = 4
 
 
 @dataclass(slots=True)
@@ -18,6 +18,7 @@ class CacheEntry:
     latency_ms: float
     candidates: list[str]
     updated: float
+    mode: str = "direct"
 
     def age(self) -> float:
         return max(0.0, time.time() - self.updated)
@@ -59,6 +60,7 @@ class Cache:
                     latency_ms=float(raw.get("latency_ms") or 0.0),
                     candidates=[str(c) for c in raw.get("candidates") or []],
                     updated=float(raw.get("updated") or 0.0),
+                    mode=str(raw.get("mode") or "direct"),
                 )
             except (TypeError, ValueError):
                 continue
@@ -76,6 +78,7 @@ class Cache:
                     "latency_ms": round(entry.latency_ms, 1),
                     "candidates": entry.candidates,
                     "updated": entry.updated,
+                    "mode": entry.mode,
                 }
                 for domain, entry in self._entries.items()
             },
@@ -103,6 +106,7 @@ class Cache:
         ip: str,
         latency_ms: float,
         candidates: list[str] | None = None,
+        mode: str = "direct",
     ) -> CacheEntry:
         entry = CacheEntry(
             domain=domain.lower(),
@@ -110,10 +114,19 @@ class Cache:
             latency_ms=latency_ms,
             candidates=list(candidates or [ip]),
             updated=time.time(),
+            mode=mode or "direct",
         )
         self._entries[entry.domain] = entry
         self._dirty = True
         return entry
+
+    def set_mode(self, domain: str, mode: str) -> None:
+        entry = self._entries.get(domain.lower())
+        if entry is None or entry.mode == mode:
+            return
+        entry.mode = mode
+        self._dirty = True
+        self.save()
 
     def snapshot(self) -> dict[str, CacheEntry]:
         return dict(self._entries)

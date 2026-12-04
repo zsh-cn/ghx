@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 
 def _state_home() -> Path:
@@ -23,6 +23,13 @@ PROBE_SAMPLES = 2
 PROBE_CONCURRENCY = 64
 DEFAULT_PORT = 7801
 MAX_HEADER = 64 * 1024
+
+# 握手套件拆分：按服务名整段匹配的拦截在看到完整域名之前就会放行
+EVASION_MODES = ("split", "deep")
+FRAG_DELAY_MS = (8, 22)
+FRAG_PROBE_LIMIT = 6
+FRAG_HELLO_LIMIT = 32 * 1024
+FRAG_HELLO_TIMEOUT = 6.0
 
 DOMAIN_GROUPS: dict[str, list[str]] = {
     "网页": [

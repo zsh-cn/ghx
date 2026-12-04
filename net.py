@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import config
+import tlsfrag
 from store import Cache, CacheEntry
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -84,7 +85,7 @@ def _walk_domains(node, out: set[str]) -> None:
             _walk_domains(item, out)
 
 
-def _collect_official_ips(node, out: set[str]) -> None:
+def _collect_official_ips(node, out: set[str], *, skip: tuple[str, ...] = ()) -> None:
     if isinstance(node, str):
         if "/" not in node:
             return
@@ -96,17 +97,21 @@ def _collect_official_ips(node, out: set[str]) -> None:
             out.add(str(net.network_address))
     elif isinstance(node, list):
         for item in node:
-            _collect_official_ips(item, out)
+            _collect_official_ips(item, out, skip=skip)
     elif isinstance(node, dict):
-        for item in node.values():
-            _collect_official_ips(item, out)
+        for key, item in node.items():
+            if str(key).lower() in skip:
+                continue
+            _collect_official_ips(item, out, skip=skip)
 
 
 def _parse_meta(payload: dict) -> MetaInfo:
     domains: set[str] = set()
     official: set[str] = set()
     _walk_domains(payload.get("domains") or {}, domains)
-    _collect_official_ips(payload, official)
+    # pages 那组地址是给 *.github.io 用的，证书虽然也覆盖 github.com，
+    # 但回的是 GitHub Pages 的 404 页面，混进候选就会把人带错地方
+    _collect_official_ips(payload, official, skip=("pages",))
     ordered = sorted(domains)
     return MetaInfo(
         domains=ordered,
@@ -289,6 +294,7 @@ class ProbeResult:
     ok: bool
     total_ms: float = 0.0
     error: str = ""
+    mode: str = "direct"
 
 
 class ProbeRejected(RuntimeError):
@@ -337,6 +343,7 @@ _ABUSE_MARKERS = (
     b"you have sent an invalid request",
     b"do not send this request again",
 )
+_PAGES_MARKERS = (b"there isn't a github pages site here",)
 _REJECT_STATUS = frozenset((403, 429, 451))
 
 _PROBE_PATHS: dict[str, str] = {
@@ -344,7 +351,16 @@ _PROBE_PATHS: dict[str, str] = {
     "raw.githubusercontent.com": "/github/gitignore/main/README.md",
 }
 
-_UNSERVING_MARKERS = ("拒绝无效请求", "健康检查", "跳转 github.com")
+# 这几个域名在探测路径上必须返回正常页面，只认 2xx 或跳回 github.com
+_HOMEPAGE_STRICT = frozenset(("github.com",))
+
+_UNSERVING_MARKERS = (
+    "拒绝无效请求",
+    "健康检查",
+    "跳转 github.com",
+    "GitHub Pages 页面",
+    "首页不是正常页面",
+)
 
 _REDIRECT_TO_GITHUB_OK = frozenset(("github.com", "www.github.com", "codeload.github.com"))
 
@@ -363,6 +379,11 @@ def _http_status(head: bytes) -> int | None:
 def _is_abuse_page(head: bytes, body: bytes) -> bool:
     lowered = ((head or b"") + b"\r\n" + (body or b"")).lower()
     return any(marker in lowered for marker in _ABUSE_MARKERS)
+
+
+def _is_pages_page(body: bytes) -> bool:
+    lowered = (body or b"").lower()
+    return any(marker in lowered for marker in _PAGES_MARKERS)
 
 
 def _decode_chunked(body: bytes) -> bytes:
@@ -391,7 +412,7 @@ def _is_health_page(head: bytes, body: bytes) -> bool:
 
 async def _read_probe_body(reader: asyncio.StreamReader) -> bytes:
     try:
-        return await asyncio.wait_for(reader.read(2048), timeout=0.8)
+        return await asyncio.wait_for(reader.read(4096), timeout=0.8)
     except (asyncio.TimeoutError, OSError):
         return b""
 
@@ -410,10 +431,15 @@ async def _response_error(
     if 200 <= status < 300:
         if _is_health_page(head, await _read_probe_body(reader)):
             return "HTTP 200（健康检查页，不服务该域名）"
-    if status == 400:
+    elif 400 <= status < 500:
         body = await _read_probe_body(reader)
         if _is_abuse_page(head, body):
             return "HTTP 400（GitHub 拒绝无效请求）"
+        if _is_pages_page(body):
+            return f"HTTP {status}（GitHub Pages 页面，不服务该域名）"
+    if domain in _HOMEPAGE_STRICT and not 200 <= status < 300:
+        if not (300 <= status < 400 and _redirects_to_github(head)):
+            return f"HTTP {status}（{domain} 首页不是正常页面）"
     return ""
 
 
@@ -512,16 +538,101 @@ async def probe_domain(
     return sorted(results, key=lambda r: (not r.ok, r.total_ms))
 
 
+async def _probe_frag_once(ip: str, domain: str, mode: str) -> float:
+    """用自行切分的握手包连一次，握手成功（证书匹配）即视为该 IP 可用。"""
+    obj, incoming, outgoing, hello = tlsfrag.outbound_hello(_SSL_CTX, domain)
+    chunks = tlsfrag.plan(hello, mode)
+
+    started = time.perf_counter()
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(ip, PROBE_PORT), timeout=config.PROBE_TIMEOUT
+    )
+    try:
+        await asyncio.wait_for(
+            tlsfrag.send_chunks(writer, chunks), timeout=config.PROBE_TIMEOUT
+        )
+        deadline = started + config.PROBE_TIMEOUT * 3
+        while True:
+            pending = outgoing.read()
+            if pending:
+                writer.write(pending)
+                await asyncio.wait_for(writer.drain(), timeout=config.PROBE_TIMEOUT)
+            try:
+                obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                pass
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            data = await asyncio.wait_for(reader.read(4096), timeout=remaining)
+            if not data:
+                raise ConnectionResetError("对端在握手阶段断开")
+            incoming.write(data)
+        return (time.perf_counter() - started) * 1000.0
+    finally:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+
+
+async def probe_ip_frag(domain: str, ip: str, mode: str) -> ProbeResult:
+    try:
+        handshake_ms = await _probe_frag_once(ip, domain, mode)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return ProbeResult(ip=ip, ok=False, error=_describe(exc), mode=mode)
+    return ProbeResult(ip=ip, ok=True, total_ms=handshake_ms, mode=mode)
+
+
+async def probe_domain_frag(
+    domain: str, ips: list[str], mode: str
+) -> list[ProbeResult]:
+    limit = asyncio.Semaphore(max(1, config.PROBE_CONCURRENCY))
+
+    async def guarded(ip: str) -> ProbeResult:
+        async with limit:
+            return await probe_ip_frag(domain, ip, mode)
+
+    results = await asyncio.gather(*(guarded(ip) for ip in ips))
+    return sorted(results, key=lambda r: (not r.ok, r.total_ms))
+
+
 CANDIDATE_LIMIT = 8
 OFFICIAL_FALLBACK_LIMIT = 64
 OFFICIAL_FALLBACK_BATCH = 32
 
-SNI_BLOCK_TTL = 3600.0
+SNI_BLOCK_TTL = 1800.0
 SNI_BLOCK_MIN_PROBES = 16
 SNI_BLOCK_MIN_NETS = 4
 SNI_BLOCK_TCP_SAMPLES = 4
 REPROBE_COOLDOWN = 20.0
 REFRESH_INTERVAL = 900.0
+HANDSHAKE_FAIL_WINDOW = 300.0
+HANDSHAKE_FAIL_ESCALATE = 3
+HANDSHAKE_FAIL_COOLDOWN = 60.0
+FRAG_PREFER_TTL = 1800.0
+
+
+def _evasion_pool(results: list[ProbeResult]) -> list[str]:
+    """握手失败的候选，排除明确「不服务该域名」的（换种发法也解决不了）。"""
+    pool: list[str] = []
+    for r in results:
+        if r.ok or any(k in r.error for k in _UNSERVING_MARKERS):
+            continue
+        if r.ip not in pool:
+            pool.append(r.ip)
+    return pool
+
+
+def _unserving_free(ips: list[str], results: list[ProbeResult]) -> list[str]:
+    bad = {
+        r.ip
+        for r in results
+        if not r.ok and any(k in r.error for k in _UNSERVING_MARKERS)
+    }
+    return [ip for ip in ips if ip not in bad]
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -538,15 +649,58 @@ class IpResolver:
         cache: Cache | None = None,
         *,
         log: Callable[[str], None] | None = None,
+        on_mode: Callable[[str, str], None] | None = None,
     ) -> None:
         self.cache = cache or Cache()
         self.ttl = config.CACHE_TTL
         self.log = log or (lambda _msg: None)
+        self.on_mode = on_mode or (lambda _host, _mode: None)
         self._inflight: dict[str, asyncio.Task[CacheEntry | None]] = {}
         self._background: set[asyncio.Task] = set()
         self._fallback_ok: dict[str, float] = {}
         self._fallback_seeded = False
         self._reprobe_at: dict[str, float] = {}
+        self._hs_hits: dict[str, list[float]] = {}
+        self._frag_prefer: dict[str, float] = {}
+
+    def _frag_preferred(self, host: str) -> bool:
+        stamp = self._frag_prefer.get(host)
+        return stamp is not None and (time.monotonic() - stamp) < FRAG_PREFER_TTL
+
+    def mode_for(self, host: str) -> str:
+        host = (host or "").strip().lower().rstrip(".")
+        if not config.is_github_host(host):
+            return "direct"
+        entry = self.cache.fresh(host, self.ttl)
+        return (entry.mode if entry else "") or "direct"
+
+    def handshake_failure(self, host: str, ip: str = "") -> None:
+        """隧道刚建立就在握手阶段被中断：累计几次后改走分片。"""
+        host = (host or "").strip().lower().rstrip(".")
+        if not host or _is_ip_literal(host) or not config.is_github_host(host):
+            return
+
+        now = time.monotonic()
+        hits = [t for t in self._hs_hits.get(host, []) if now - t < HANDSHAKE_FAIL_WINDOW]
+        hits.append(now)
+        self._hs_hits[host] = hits
+
+        if len(hits) >= HANDSHAKE_FAIL_ESCALATE:
+            self._hs_hits.pop(host, None)
+            self._frag_prefer[host] = now
+            if now - self._reprobe_at.get(host, 0.0) < HANDSHAKE_FAIL_COOLDOWN:
+                return
+            self._reprobe_at[host] = now
+            entry = self.cache.get(host)
+            if entry is not None and entry.mode == "direct":
+                self.cache.set_mode(host, config.EVASION_MODES[0])
+                self.on_mode(host, config.EVASION_MODES[0])
+                self.log(f"{host} 连接反复卡在握手阶段，改为分片发送")
+            self._spawn(self._refresh_quietly(host))
+            return
+
+        if len(hits) >= 2:
+            self.report_failure(host, ip)
 
     def report_failure(self, host: str, ip: str = "") -> None:
         host = (host or "").strip().lower().rstrip(".")
@@ -682,7 +836,7 @@ class IpResolver:
                 if ip in official and ip not in self._fallback_ok:
                     self._fallback_ok[ip] = entry.updated
 
-    async def _sni_block_verdict(self, host: str, results: list[ProbeResult]) -> bool:
+    def _looks_like_sni_block(self, results: list[ProbeResult]) -> bool:
         if len(results) < SNI_BLOCK_MIN_PROBES or any(r.ok for r in results):
             return False
 
@@ -694,17 +848,27 @@ class IpResolver:
         if len(nets) < SNI_BLOCK_MIN_NETS:
             return False
 
-        sample = [r.ip for r in results if not r.ok][:SNI_BLOCK_TCP_SAMPLES]
-        checks = await asyncio.gather(*(_tcp_reachable(ip) for ip in sample))
-        if not any(checks):
-            return False
-
-        self.cache.mark_blocked(host)
-        self.log(
-            f"{host} 疑似 SNI 阻断（TCP 可达、TLS 全被重置），"
-            f"{SNI_BLOCK_TTL / 60:.0f} 分钟内直接跳过"
-        )
         return True
+
+    async def _tcp_any(self, ips: list[str]) -> bool:
+        sample = [ip for ip in dict.fromkeys(ips)][:SNI_BLOCK_TCP_SAMPLES]
+        if not sample:
+            return False
+        checks = await asyncio.gather(*(_tcp_reachable(ip, 2.0) for ip in sample))
+        return any(checks)
+
+    async def _try_evasion(self, host: str, ips: list[str]) -> list[ProbeResult]:
+        pool = [ip for ip in dict.fromkeys(ips)][:config.FRAG_PROBE_LIMIT]
+        if not pool:
+            return []
+        for mode in config.EVASION_MODES:
+            hits = [r for r in await probe_domain_frag(host, pool, mode) if r.ok]
+            if hits:
+                self.log(
+                    f"{host} 常规握手被中断，改用 {mode} 分片后可用（{hits[0].ip}）"
+                )
+                return hits
+        return []
 
     async def _probe_fallback(
         self,
@@ -733,10 +897,20 @@ class IpResolver:
                     self._fallback_ok[r.ip] = now
                 return hit
 
-            if await self._sni_block_verdict(host, results):
-                raise SniBlocked(
-                    f"{host} 疑似 SNI 阻断（TCP 可达、TLS 全被重置），跳过"
-                )
+            if self._looks_like_sni_block(results):
+                pool = _evasion_pool(results)
+                if pool and await self._tcp_any(pool):
+                    hits = await self._try_evasion(host, pool)
+                    if hits:
+                        return hits
+                    self.cache.mark_blocked(host)
+                    self.log(
+                        f"{host} 疑似 SNI 阻断（TCP 可达、TLS 全被重置），"
+                        f"分片无效，{SNI_BLOCK_TTL / 60:.0f} 分钟内跳过"
+                    )
+                    raise SniBlocked(
+                        f"{host} 疑似 SNI 阻断（TCP 可达、TLS 全被重置），跳过"
+                    )
 
             start += OFFICIAL_FALLBACK_BATCH
             if start >= cap and cap < len(fallback):
@@ -776,6 +950,17 @@ class IpResolver:
 
         alive = [r for r in results if r.ok]
 
+        if ips and self._frag_preferred(host):
+            hits = await self._try_evasion(host, _unserving_free(ips, results))
+            if hits:
+                alive = hits
+                results.extend(hits)
+
+        if not alive and results:
+            pool = _evasion_pool(results)
+            if pool and await self._tcp_any(pool):
+                alive = await self._try_evasion(host, pool)
+
         if not alive:
             alive = await self._probe_fallback(host, results, sample_count)
         probed = len(results)
@@ -798,16 +983,21 @@ class IpResolver:
         self.cache.clear_blocked(host)
 
         best = alive[0]
+        previous = self.cache.get(host)
+        prev_mode = previous.mode if previous else ""
         ordered = [r.ip for r in alive] + [
             r.ip
             for r in results
             if not r.ok and not any(k in r.error for k in _UNSERVING_MARKERS)
         ]
-        entry = self.cache.put(host, best.ip, best.total_ms, ordered)
+        entry = self.cache.put(host, best.ip, best.total_ms, ordered, mode=best.mode)
         self.cache.save()
+        if entry.mode != prev_mode:
+            self.on_mode(host, entry.mode)
+        note = "" if best.mode == "direct" else f", 分片 {best.mode}"
         self.log(
             f"优选 {host} -> {best.ip} ({best.total_ms:.0f} ms, "
-            f"{len(alive)}/{probed} 可用, {time.perf_counter() - started:.1f}s)"
+            f"{len(alive)}/{probed} 可用, {time.perf_counter() - started:.1f}s{note})"
         )
         return entry
 
