@@ -18,6 +18,15 @@ STOP_TIMEOUT = 2.0
 TUNNEL_ABORT_WINDOW = 3.5
 CRLF = b"\r\n"
 
+# 隧道重建策略：先单试最优地址，再并行抢跑其余组合
+ATTEMPT_TIMEOUT = 2.2
+RACE_TIMEOUT = 4.0
+RACE_WIDTH = 3
+TUNNEL_BUDGET = 12.0
+REFRESH_WAIT = 7.0
+HELLO_WAIT = 1.5
+TLS_SERVER_FIRST = (0x16, 0x14)
+
 
 @dataclass
 class ProxyStats:
@@ -134,31 +143,56 @@ class ProxyServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         target: str,
-    ) -> asyncio.StreamWriter:
+    ) -> asyncio.StreamWriter | None:
         try:
             host, port = _split_authority(target, 443)
         except ValueError as exc:
             raise _ProxyError(400, f"CONNECT 目标无效: {target}") from exc
 
-        started = time.perf_counter()
-        ip, upstream = await self._open_upstream(host, port)
-        elapsed = (time.perf_counter() - started) * 1000
-
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await writer.drain()
 
-        self._log(f"→ {host}:{port} via {ip} ({elapsed:.0f} ms)")
+        started = time.perf_counter()
+        payload, hello_len = (
+            await self._read_first_payload(reader) if port == 443 else (b"", 0)
+        )
 
-        sent = 0
-        received = 0
+        upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter]
+        ip = ""
+        first = b""
+        mode = "direct"
+
         try:
-            mode = self.resolver.mode_for(host) if port == 443 else "direct"
-            if mode != "direct":
-                sent += await self._forward_hello(reader, upstream[1], mode)
-            more_sent, received = await self._pump_both(
+            if hello_len:
+                ip, upstream, first, mode = await self._open_tls(host, port, payload, hello_len)
+            else:
+                try:
+                    ip, upstream = await self._open_upstream(host, port)
+                except _ProxyError as exc:
+                    raise _TunnelFailure(str(exc)) from exc
+                if payload:
+                    upstream[1].write(payload)
+                    await upstream[1].drain()
+        except _TunnelFailure as exc:
+            self._log(f"✗ {host}:{port} 全部尝试失败（{exc}）")
+            self.resolver.handshake_failure(host)
+            return None
+
+        elapsed = (time.perf_counter() - started) * 1000
+        note = "" if mode == "direct" else f", {mode}"
+        self._log(f"→ {host}:{port} via {ip}{note} ({elapsed:.0f} ms)")
+
+        sent = len(payload)
+        received = len(first)
+        try:
+            if first:
+                writer.write(first)
+                await writer.drain()
+            more_sent, more_received = await self._pump_both(
                 reader, writer, upstream[0], upstream[1]
             )
             sent += more_sent
+            received += more_received
         except BaseException:
             self._release(upstream[1])
             raise
@@ -168,15 +202,23 @@ class ProxyServer:
             self.resolver.handshake_failure(host, ip)
         return upstream[1]
 
-    async def _forward_hello(
-        self, reader: asyncio.StreamReader, upstream: asyncio.StreamWriter, mode: str
-    ) -> int:
-        """把客户端的第一份握手包按策略拆开再发，其余字节原样转发。"""
+    async def _read_first_payload(
+        self, reader: asyncio.StreamReader
+    ) -> tuple[bytes, int]:
+        """读客户端的第一份数据，返回 (原始字节, 完整 TLS 握手长度)。
+
+        非 TLS、超时、没收全都按 0 处理，调用方会走原样转发的老路。
+        """
         buf = bytearray()
         info: tlsfrag.Hello | None = None
+        deadline = time.monotonic() + HELLO_WAIT
+
         while len(buf) < config.FRAG_HELLO_LIMIT:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
             try:
-                chunk = await asyncio.wait_for(reader.read(4096), config.FRAG_HELLO_TIMEOUT)
+                chunk = await asyncio.wait_for(reader.read(4096), left)
             except (asyncio.TimeoutError, OSError):
                 break
             if not chunk:
@@ -189,21 +231,204 @@ class ProxyServer:
                 break
 
         if not buf:
-            return 0
-
+            return b"", 0
         data = bytes(buf)
         self.stats.bytes_up += len(data)
-        if info is None or not info.complete(len(data)):
-            upstream.write(data)
-            await upstream.drain()
-            return len(data)
+        if info is not None and info.complete(len(data)):
+            return data, info.total
+        return data, 0
 
-        head, tail = data[:info.total], data[info.total:]
-        await tlsfrag.send_chunks(upstream, tlsfrag.plan(head, mode))
+    def _attempt_plan(self, host: str, candidates: list[str]) -> list[tuple[str, str]]:
+        preferred = self.resolver.mode_for(host)
+        alt = "deep" if preferred != "deep" else "split"
+        plan: list[tuple[str, str]] = [(candidates[0], preferred)]
+        plan.append((candidates[0], alt))
+        for ip in candidates[1:]:
+            plan.append((ip, preferred))
+        for ip in candidates[1:]:
+            plan.append((ip, alt))
+        return plan
+
+    async def _open_tls(
+        self,
+        host: str,
+        port: int,
+        payload: bytes,
+        hello_len: int,
+    ) -> tuple[str, tuple[asyncio.StreamReader, asyncio.StreamWriter], bytes, str]:
+        """把同一份 ClientHello 在不同地址、不同发法上重放，直到握手真的走通。
+
+        浏览器始终只看到一条连接：中间换地址、换分片方式都在本机完成，
+        所以对方丢回来的 RST 不会变成浏览器的 ERR_CONNECTION_RESET。
+        """
+        hello = payload[:hello_len]
+        tail = payload[hello_len:]
+        deadline = time.monotonic() + TUNNEL_BUDGET
+
+        candidates = await self.resolver.candidates(host)
+        plan = self._attempt_plan(host, candidates) if candidates else []
+        flaky = self.resolver.is_flaky(host)
+        if flaky and plan:
+            self._log(f"↻ {host} 最近不稳定，直接并行抢跑")
+
+        groups = self._attempt_groups(plan, wide=flaky)
+        for group in groups:
+            left = deadline - time.monotonic()
+            if left <= 0.5:
+                break
+            timeout = min(RACE_TIMEOUT if len(group) > 1 else ATTEMPT_TIMEOUT, left)
+            got = await self._race(port, hello, tail, group, timeout)
+            if got:
+                self.resolver.note_good(host, got[0])
+                return got
+            self._log(
+                f"↻ {host} 这一批没成（{', '.join(f'{ip}/{mode}' for ip, mode in group)}）"
+            )
+            for ip, _mode in group:
+                self.resolver.report_failure(host, ip)
+
+        tried = {ip for group in groups for ip, _ in group}
+
+        # 刚才失败的过程中，后台可能已经重新优选出一批新地址（做过内容校验），
+        # 直接拿来抢跑，比再等一次完整探测快得多
+        for _ in range(2):
+            fresh = [ip for ip in await self.resolver.candidates(host) if ip not in tried]
+            left = deadline - time.monotonic()
+            if not fresh or left <= 0.5:
+                break
+            tried.update(fresh)
+            got = await self._race(
+                port, hello, tail,
+                [(ip, self.resolver.mode_for(host)) for ip in fresh[:RACE_WIDTH]],
+                min(RACE_TIMEOUT, left),
+            )
+            if got:
+                self.resolver.note_good(host, got[0])
+                return got
+            if len(fresh) <= RACE_WIDTH:
+                break
+
+        # 最后一步：强制重新解析一次，再抢最后一把
+        left = deadline - time.monotonic()
+        if left > 1.0:
+            try:
+                await asyncio.wait_for(
+                    self.resolver.ensure(host, force=True),
+                    timeout=min(REFRESH_WAIT, left),
+                )
+            except Exception:
+                pass
+            fresh = await self.resolver.candidates(host)
+            got = await self._race(
+                port, hello, tail,
+                [(ip, self.resolver.mode_for(host)) for ip in fresh[:RACE_WIDTH]],
+                max(1.0, min(RACE_TIMEOUT, deadline - time.monotonic())),
+            )
+            if got:
+                self.resolver.note_good(host, got[0])
+                return got
+
+        raise _TunnelFailure("地址与发送方式都试过了")
+
+    @staticmethod
+    def _attempt_groups(plan: list[tuple[str, str]], *, wide: bool) -> list[list[tuple[str, str]]]:
+        groups: list[list[tuple[str, str]]] = []
+        rest = list(plan)
+        if not wide and rest:
+            groups.append(rest[:1])
+            rest = rest[1:]
+        while rest and len(groups) < 3:
+            groups.append(rest[:RACE_WIDTH])
+            rest = rest[RACE_WIDTH:]
+        return groups
+
+    async def _race(
+        self,
+        port: int,
+        hello: bytes,
+        tail: bytes,
+        attempts: list[tuple[str, str]],
+        timeout: float,
+    ) -> tuple[str, tuple[asyncio.StreamReader, asyncio.StreamWriter], bytes, str] | None:
+        if not attempts:
+            return None
+        tasks = [
+            asyncio.create_task(self._try_tunnel(port, hello, tail, ip, mode, timeout))
+            for ip, mode in attempts
+        ]
+        try:
+            pending = set(tasks)
+            deadline = time.monotonic() + timeout + 0.3
+            while pending:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    break
+                for task in done:
+                    if task.cancelled() or task.exception() is not None:
+                        continue
+                    result = task.result()
+                    if result is not None:
+                        return result
+            return None
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _try_tunnel(
+        self,
+        port: int,
+        hello: bytes,
+        tail: bytes,
+        ip: str,
+        mode: str,
+        timeout: float,
+    ) -> tuple[str, tuple[asyncio.StreamReader, asyncio.StreamWriter], bytes, str] | None:
+        box: dict[str, object] = {}
+        keep = False
+        try:
+            first = await asyncio.wait_for(
+                self._send_hello(box, ip, port, hello, tail, mode), timeout
+            )
+            writer = box.get("writer")
+            if first and first[0] in TLS_SERVER_FIRST and writer is not None:
+                keep = True
+                return ip, (box["reader"], writer), first, mode
+            return None
+        except (asyncio.TimeoutError, OSError, ValueError):
+            return None
+        finally:
+            if not keep:
+                writer = box.get("writer")
+                if writer is not None:
+                    self._release(writer)
+
+    async def _send_hello(
+        self,
+        box: dict[str, object],
+        ip: str,
+        port: int,
+        hello: bytes,
+        tail: bytes,
+        mode: str,
+    ) -> bytes:
+        reader, writer = await asyncio.open_connection(ip, port)
+        box["reader"], box["writer"] = reader, writer
+        if mode == "direct":
+            writer.write(hello)
+            await writer.drain()
+        else:
+            await tlsfrag.send_chunks(writer, tlsfrag.plan(hello, mode))
         if tail:
-            upstream.write(tail)
-            await upstream.drain()
-        return len(data)
+            writer.write(tail)
+            await writer.drain()
+        return await reader.read(4096)
 
     async def _do_plain(
         self,
@@ -303,12 +528,12 @@ class ProxyServer:
         client_writer: asyncio.StreamWriter,
         upstream_reader: asyncio.StreamReader,
         upstream_writer: asyncio.StreamWriter,
-    ) -> int:
-        counts = await asyncio.gather(
+    ) -> tuple[int, int]:
+        up, down = await asyncio.gather(
             self._pump(client_reader, upstream_writer, upload=True),
             self._pump(upstream_reader, client_writer, upload=False),
         )
-        return sum(counts)
+        return up, down
 
     async def _pump(
         self,
@@ -348,6 +573,10 @@ class _ProxyError(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+class _TunnelFailure(Exception):
+    """所有地址与发送方式都没能把隧道建起来。"""
 
 
 def _is_pac_request(target: str) -> bool:

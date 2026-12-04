@@ -667,6 +667,43 @@ class IpResolver:
         stamp = self._frag_prefer.get(host)
         return stamp is not None and (time.monotonic() - stamp) < FRAG_PREFER_TTL
 
+    def is_flaky(self, host: str) -> bool:
+        """这个域名最近是否反复断过，断过就别再一条一条慢慢试了。"""
+        host = (host or "").strip().lower().rstrip(".")
+        if self._frag_preferred(host):
+            return True
+        now = time.monotonic()
+        return any(now - t < HANDSHAKE_FAIL_WINDOW for t in self._hs_hits.get(host, []))
+
+    def note_good(self, host: str, ip: str) -> None:
+        host = (host or "").strip().lower().rstrip(".")
+        if not host or not ip or _is_ip_literal(host):
+            return
+        self.cache.promote(host, ip)
+
+    def spare_ips(self, host: str, *, limit: int = 4) -> list[str]:
+        """候选之外的备用地址（仅供探测参考，隧道不直接使用未校验的地址）。"""
+        host = (host or "").strip().lower().rstrip(".")
+        if not host or _is_ip_literal(host) or not config.is_github_host(host):
+            return []
+
+        skip: set[str] = set()
+        entry = self.cache.get(host)
+        if entry is not None:
+            skip.add(entry.ip)
+            skip.update(entry.candidates)
+        return self._fallback_ips(host, exclude=skip)[: max(0, limit)]
+
+    def refresh_soon(self, host: str) -> None:
+        host = (host or "").strip().lower().rstrip(".")
+        if not host or not config.is_github_host(host):
+            return
+        now = time.monotonic()
+        if now - self._reprobe_at.get(host, 0.0) < REPROBE_COOLDOWN:
+            return
+        self._reprobe_at[host] = now
+        self._spawn(self._refresh_quietly(host))
+
     def mode_for(self, host: str) -> str:
         host = (host or "").strip().lower().rstrip(".")
         if not config.is_github_host(host):

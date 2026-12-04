@@ -128,6 +128,18 @@ class Cache:
         self._dirty = True
         self.save()
 
+    def promote(self, domain: str, ip: str) -> None:
+        """把刚刚真的连通过的地址提到最前面，下次先用它。"""
+        entry = self._entries.get(domain.lower())
+        if entry is None or not ip or entry.ip == ip:
+            return
+        if ip in entry.candidates:
+            entry.candidates.remove(ip)
+        entry.candidates.insert(0, ip)
+        entry.ip = ip
+        self._dirty = True
+        self.save()
+
     def snapshot(self) -> dict[str, CacheEntry]:
         return dict(self._entries)
 
