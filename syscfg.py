@@ -1,229 +1,239 @@
 from __future__ import annotations
-
+import contextlib
 import ctypes
 import json
 import os
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-
+from pathlib import Path
 import config
-
+HOSTS_PATH = Path(os.path.expandvars(r"%SystemRoot%\System32\drivers\etc\hosts"))
+BEGIN_MARK = "# ghx begin"
+END_MARK = "# ghx end"
+CONFLICT_MARK = "# ghx: "
+CRLF = "\r\n"
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 VALUE_ENABLE = "ProxyEnable"
 VALUE_SERVER = "ProxyServer"
 VALUE_OVERRIDE = "ProxyOverride"
 VALUE_AUTOCONFIG = "AutoConfigURL"
-DEFAULT_OVERRIDE = "<local>"
-
-MODE_MANUAL = "manual"
-MODE_PAC = "pac"
-PAC_PATH = "/proxy.pac"
-
+STATE_FILE = config.HOME_DIR / "state.json"
 _INTERNET_OPTION_REFRESH = 37
 _INTERNET_OPTION_SETTINGS_CHANGED = 39
-
-PROXY_BACKUP = config.HOME_DIR / "system_proxy_backup.json"
-
-
+class HostsError(RuntimeError):
+    pass
 def supported() -> bool:
     return sys.platform == "win32"
-
-
-class WinRegBackend:
-    def __init__(self, path: str = REG_PATH) -> None:
-        self.path = path
-
-    def read(self) -> dict[str, object]:
-        import winreg
-
-        out: dict[str, object] = {}
+def _read_hosts() -> tuple[str, str]:
+    raw = HOSTS_PATH.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", "replace"), "utf-8"
+    for encoding in ("utf-8", "gbk", "latin-1"):
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.path) as key:
-                for name in (VALUE_ENABLE, VALUE_SERVER, VALUE_OVERRIDE, VALUE_AUTOCONFIG):
-                    try:
-                        out[name] = winreg.QueryValueEx(key, name)[0]
-                    except FileNotFoundError:
-                        out[name] = None
-        except FileNotFoundError:
-            out = {name: None for name in
-                   (VALUE_ENABLE, VALUE_SERVER, VALUE_OVERRIDE, VALUE_AUTOCONFIG)}
-        return out
-
-    def write(self, values: dict[str, object]) -> None:
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, self.path, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            for name, value in values.items():
-                if value is None:
-                    try:
-                        winreg.DeleteValue(key, name)
-                    except FileNotFoundError:
-                        pass
-                elif name == VALUE_ENABLE:
-                    winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
-                else:
-                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
-
-
-@dataclass
-class Snapshot:
-    enabled: int
-    server: str | None
-    override: str | None
-    auto_config_url: str | None = None
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "enabled": self.enabled,
-            "server": self.server,
-            "override": self.override,
-            "auto_config_url": self.auto_config_url,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "Snapshot":
-        return cls(
-            enabled=int(data.get("enabled") or 0),
-            server=data.get("server"),
-            override=data.get("override"),
-            auto_config_url=data.get("auto_config_url"),
-        )
-
-
-def notify_change() -> None:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1"), "latin-1"
+def _write_hosts(text: str, encoding: str) -> None:
+    try:
+        HOSTS_PATH.write_text(text, encoding=encoding, newline="")
+    except PermissionError as exc:
+        raise HostsError("没有写入 hosts 的权限，请以管理员身份运行") from exc
+    except OSError as exc:
+        raise HostsError(f"写入 hosts 失败：{exc}") from exc
+def hosts_applied() -> bool:
+    if not HOSTS_PATH.is_file():
+        return False
+    with contextlib.suppress(OSError):
+        text, _ = _read_hosts()
+        return BEGIN_MARK in text
+    return False
+def can_write_hosts() -> bool:
+    if not supported() or not HOSTS_PATH.is_file():
+        return False
+    try:
+        with open(HOSTS_PATH, "a", encoding="utf-8"):
+            return True
+    except OSError:
+        return False
+def _strip_block(lines: list[str]) -> tuple[list[str], bool]:
+    out: list[str] = []
+    inside = False
+    found = False
+    for line in lines:
+        if line.strip() == BEGIN_MARK:
+            inside = True
+            found = True
+            continue
+        if line.strip() == END_MARK:
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    return out, found
+def _is_conflicting(line: str, domain_set: config.DomainSet) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    items = stripped.replace("\t", " ").split(" ")
+    items = [item for item in items if item]
+    if len(items) < 2:
+        return False
+    return domain_set.match(items[1].strip("."))
+def apply_hosts(domains: tuple[str, ...], domain_set: config.DomainSet) -> bool:
+    if not supported():
+        return False
+    text, encoding = _read_hosts()
+    newline = CRLF if CRLF in text or "\r\n" not in text else "\n"
+    lines = text.splitlines()
+    lines, _ = _strip_block(lines)
+    for index, line in enumerate(lines):
+        if _is_conflicting(line, domain_set):
+            lines[index] = CONFLICT_MARK + line
+    block = [BEGIN_MARK]
+    block += [f"127.0.0.1 {domain}" for domain in domains]
+    block.append(END_MARK)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines.append("")
+    lines.extend(block)
+    lines.append("")
+    _write_hosts(newline.join(lines), encoding)
+    flush_dns()
+    return True
+def restore_hosts() -> bool:
+    if not supported() or not HOSTS_PATH.is_file():
+        return False
+    try:
+        text, encoding = _read_hosts()
+    except OSError:
+        return False
+    newline = CRLF if CRLF in text else "\n"
+    lines, found = _strip_block(text.splitlines())
+    restored = False
+    for index, line in enumerate(lines):
+        if line.startswith(CONFLICT_MARK):
+            lines[index] = line[len(CONFLICT_MARK):]
+            restored = True
+    if not found and not restored:
+        return False
+    while lines and not lines[-1].strip():
+        lines.pop()
+    text = newline.join(lines) + newline
+    try:
+        _write_hosts(text, encoding)
+    except HostsError:
+        return False
+    flush_dns()
+    return True
+def flush_dns() -> None:
     if not supported():
         return
     try:
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["ipconfig", "/flushdns"],
+            capture_output=True,
+            timeout=15,
+            creationflags=0x08000000,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+def notify_change() -> None:
+    if not supported():
+        return
+    with contextlib.suppress(Exception):
         wininet = ctypes.windll.Wininet
         wininet.InternetSetOptionW(0, _INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
         wininet.InternetSetOptionW(0, _INTERNET_OPTION_REFRESH, 0, 0)
-    except Exception:
-        pass
-
-
-class SystemProxy:
-    def __init__(self) -> None:
-        self.backend: WinRegBackend | None = WinRegBackend() if supported() else None
-        self._snapshot: Snapshot | None = None
-
-    @property
-    def available(self) -> bool:
-        return self.backend is not None
-
-    def current(self) -> Snapshot:
-        if self.backend is None:
-            raise RuntimeError("当前平台不支持自动配置系统代理")
-        raw = self.backend.read()
-        enabled = raw.get(VALUE_ENABLE) or 0
-        server = raw.get(VALUE_SERVER)
-        override = raw.get(VALUE_OVERRIDE)
-        auto = raw.get(VALUE_AUTOCONFIG)
-        return Snapshot(
-            enabled=int(enabled),
-            server=str(server) if server else None,
-            override=str(override) if override else None,
-            auto_config_url=str(auto) if auto else None,
-        )
-
-    def has_snapshot(self) -> bool:
-        return self._snapshot is not None
-
-    def enable(self, server: str) -> Snapshot:
-        if self.backend is None:
-            raise RuntimeError("当前平台不支持自动配置系统代理")
-        before = self.current()
-        self._snapshot = before
-        self.backend.write(
-            {
-                VALUE_ENABLE: 1,
-                VALUE_SERVER: server,
-                VALUE_OVERRIDE: DEFAULT_OVERRIDE,
-                VALUE_AUTOCONFIG: None,
-            }
-        )
-        notify_change()
-        return before
-
-    def enable_pac(self, pac_url: str) -> Snapshot:
-        if self.backend is None:
-            raise RuntimeError("当前平台不支持自动配置系统代理")
-        before = self.current()
-        self._snapshot = before
-        self.backend.write(
-            {
-                VALUE_ENABLE: 0,
-                VALUE_SERVER: None,
-                VALUE_OVERRIDE: None,
-                VALUE_AUTOCONFIG: pac_url,
-            }
-        )
-        notify_change()
-        return before
-
-    def restore(self, snapshot: Snapshot | None = None) -> bool:
-        snap = snapshot or self._snapshot
-        if self.backend is None or snap is None:
-            return False
-        self.backend.write(
-            {
-                VALUE_ENABLE: snap.enabled,
-                VALUE_SERVER: snap.server,
-                VALUE_OVERRIDE: snap.override,
-                VALUE_AUTOCONFIG: snap.auto_config_url,
-            }
-        )
-        notify_change()
-        self._snapshot = None
-        return True
-
-
-def save_proxy_backup(
-    snapshot: Snapshot,
-    server: str,
-    *,
-    mode: str = MODE_MANUAL,
-    pac_url: str | None = None,
-) -> None:
-    payload = {
-        "snapshot": snapshot.as_dict(),
-        "server": server,
-        "mode": mode,
-        "pac_url": pac_url,
-        "pid": os.getpid(),
-        "at": time.time(),
-    }
-    _write_json(PROXY_BACKUP, payload)
-
-
-def load_proxy_backup() -> dict | None:
-    return _read_backup(PROXY_BACKUP)
-
-
-def clear_proxy_backup() -> None:
+def system_proxy() -> tuple[int, str]:
+    if not supported():
+        return 0, ""
     try:
-        os.remove(PROXY_BACKUP)
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH) as key:
+            enabled = int(winreg.QueryValueEx(key, VALUE_ENABLE)[0] or 0)
+            server = str(winreg.QueryValueEx(key, VALUE_SERVER)[0] or "")
+            return enabled, server
+    except (OSError, ValueError):
+        return 0, ""
+def proxy_override_add(patterns: list[str]) -> str:
+    if not supported():
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            try:
+                previous = str(winreg.QueryValueEx(key, VALUE_OVERRIDE)[0] or "")
+            except FileNotFoundError:
+                previous = ""
+            items = [item.strip() for item in previous.split(";") if item.strip()]
+            seen = set(items)
+            for pattern in patterns:
+                if pattern not in seen:
+                    items.append(pattern)
+                    seen.add(pattern)
+            winreg.SetValueEx(key, VALUE_OVERRIDE, 0, winreg.REG_SZ, ";".join(items))
+        notify_change()
+        return previous
     except OSError:
-        pass
-
-
-GIT_SCOPED_KEYS: dict[str, str] = {
-    "http.https://github.com/.proxy": "http://127.0.0.1:{port}",
-    "https.https://github.com/.proxy": "http://127.0.0.1:{port}",
-    "http.https://codeload.github.com/.proxy": "http://127.0.0.1:{port}",
-    "https.https://codeload.github.com/.proxy": "http://127.0.0.1:{port}",
-}
-
-GIT_BACKUP = config.HOME_DIR / "git_proxy_backup.json"
-
-
-class GitError(RuntimeError):
-    pass
-
-
+        return ""
+def proxy_override_set(value: str) -> None:
+    if not supported():
+        return
+    with contextlib.suppress(OSError):
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, VALUE_OVERRIDE, 0, winreg.REG_SZ, value)
+        notify_change()
+def enable_pac(pac_url: str) -> dict:
+    if not supported():
+        return {}
+    snapshot: dict[str, object] = {}
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            for name in (VALUE_ENABLE, VALUE_SERVER, VALUE_AUTOCONFIG):
+                try:
+                    snapshot[name] = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    snapshot[name] = None
+            winreg.SetValueEx(key, VALUE_ENABLE, 0, winreg.REG_DWORD, 0)
+            with contextlib.suppress(FileNotFoundError):
+                winreg.DeleteValue(key, VALUE_SERVER)
+            winreg.SetValueEx(key, VALUE_AUTOCONFIG, 0, winreg.REG_SZ, pac_url)
+        notify_change()
+    except OSError:
+        return {}
+    return snapshot
+def restore_auto_config(snapshot: dict) -> None:
+    if not supported() or not snapshot:
+        return
+    with contextlib.suppress(OSError):
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            enabled = snapshot.get(VALUE_ENABLE)
+            winreg.SetValueEx(key, VALUE_ENABLE, 0, winreg.REG_DWORD, int(enabled or 0))
+            for name in (VALUE_SERVER, VALUE_AUTOCONFIG):
+                value = snapshot.get(name)
+                if value is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        winreg.DeleteValue(key, name)
+                else:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
+        notify_change()
 def _git_run(args: list[str]) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
@@ -233,84 +243,61 @@ def _git_run(args: list[str]) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            creationflags=0x08000000 if supported() else 0,
         )
-    except FileNotFoundError as exc:
-        raise GitError("未找到 git，请先安装 Git 并确保在 PATH 中") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise GitError("git 命令超时") from exc
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
     output = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0, output.strip()
-
-
 def git_available() -> bool:
-    try:
-        ok, _ = _git_run(["--version"])
-        return ok
-    except GitError:
-        return False
-
-
-def git_snapshot() -> dict[str, str | None]:
+    ok, _ = _git_run(["--version"])
+    return ok
+def git_sslverify() -> str | None:
+    ok, out = _git_run(["config", "--global", "--get", "http.sslverify"])
+    return out if ok and out else None
+def set_git_sslverify(value: str | None) -> None:
+    if value is None:
+        _git_run(["config", "--global", "--unset-all", "http.sslverify"])
+    else:
+        _git_run(["config", "--global", "http.sslverify", value])
+GIT_PROXY_KEYS = (
+    "http.https://github.com/.proxy",
+    "https.https://github.com/.proxy",
+    "http.https://codeload.github.com/.proxy",
+    "https.https://codeload.github.com/.proxy",
+)
+def git_proxy_snapshot() -> dict[str, str | None]:
     snap: dict[str, str | None] = {}
-    for key in GIT_SCOPED_KEYS:
+    for key in GIT_PROXY_KEYS:
         ok, out = _git_run(["config", "--global", "--get", key])
-        snap[key] = out.strip() if ok and out.strip() else None
+        snap[key] = out if ok and out else None
     return snap
-
-
-def apply_git(port: int) -> dict[str, str | None]:
-    snap = git_snapshot()
+def git_proxy_apply(port: int) -> None:
     value = f"http://127.0.0.1:{port}"
-    for key in GIT_SCOPED_KEYS:
-        ok, out = _git_run(["config", "--global", key, value])
-        if not ok:
-            raise GitError(f"设置 {key} 失败: {out}")
-    return snap
-
-
-def restore_git(snap: dict[str, str | None]) -> None:
+    for key in GIT_PROXY_KEYS:
+        _git_run(["config", "--global", key, value])
+def git_proxy_restore(snap: dict[str, str | None]) -> None:
     for key, value in snap.items():
         if value is None:
             _git_run(["config", "--global", "--unset-all", key])
         else:
             _git_run(["config", "--global", key, value])
-
-
-def git_points_to(port: int) -> bool:
-    ok, out = _git_run(["config", "--global", "--get", "http.https://github.com/.proxy"])
-    return ok and out == f"http://127.0.0.1:{port}"
-
-
-def save_git_backup(snap: dict, port: int) -> None:
-    payload = {
-        "snapshot": snap,
-        "port": port,
-        "pid": os.getpid(),
-        "at": time.time(),
-    }
-    _write_json(GIT_BACKUP, payload)
-
-
-def load_git_backup() -> dict | None:
-    return _read_backup(GIT_BACKUP)
-
-
-def clear_git_backup() -> None:
-    try:
-        os.remove(GIT_BACKUP)
-    except OSError:
-        pass
-
-
+def save_state(payload: dict) -> None:
+    data = dict(payload)
+    data["pid"] = os.getpid()
+    data["at"] = time.time()
+    _write_json(STATE_FILE, data)
+def load_state() -> dict | None:
+    return _read_backup(STATE_FILE)
+def clear_state() -> None:
+    with contextlib.suppress(OSError):
+        STATE_FILE.unlink()
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if sys.platform == "win32":
+    if supported():
         try:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = ctypes.windll.kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION, False, pid
-            )
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
             if handle:
                 ctypes.windll.kernel32.CloseHandle(handle)
                 return True
@@ -322,9 +309,7 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-
-
-def _write_json(path, payload: dict) -> None:
+def _write_json(path: Path, payload: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = f"{path}.tmp"
@@ -333,12 +318,10 @@ def _write_json(path, payload: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
-
-
-def _read_backup(path) -> dict | None:
+def _read_backup(path: Path) -> dict | None:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
-    return data if isinstance(data, dict) and "snapshot" in data else None
+    return data if isinstance(data, dict) else None

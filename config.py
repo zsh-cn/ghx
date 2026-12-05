@@ -1,107 +1,48 @@
 from __future__ import annotations
-
 import ipaddress
 import json
 import os
+import re
+import socket
 from dataclasses import dataclass
 from pathlib import Path
-
-VERSION = "1.3.0"
-
-
+VERSION = "2.0.0"
 def _state_home() -> Path:
     override = os.environ.get("GHX_HOME")
     if override:
         return Path(override).expanduser().resolve()
     return Path.home() / ".ghx"
-
-
 HOME_DIR = _state_home()
-CACHE_FILE = HOME_DIR / "cache.json"
 USAGE_FILE = HOME_DIR / "usage.json"
-
-CACHE_TTL = 6 * 3600
-PROBE_TIMEOUT = 4.0
-PROBE_SAMPLES = 2
-PROBE_CONCURRENCY = 64
-DEFAULT_PORT = 7801
+ENDPOINTS_FILE = HOME_DIR / "endpoints.json"
+CA_DIR = HOME_DIR / "cacert"
+CA_CERT_FILE = CA_DIR / "ghx.crt"
+CA_KEY_FILE = CA_DIR / "ghx.key"
+LEAF_DIR = CA_DIR / "leaf"
+CA_SUBJECT = "/CN=GHX"
+SSH_PORT_BASE = 22
+GIT_PORT_BASE = 9418
+HTTP_PORT_BASE = 80
+HTTPS_PORT_BASE = 443
+PROXY_PORT_BASE = 38457
+PAC_PATH = "/proxy.pac"
 MAX_HEADER = 64 * 1024
-
-# 先用 TCP 建连粗筛一遍，只把最靠前的几个拿去做完整的握手与内容校验。
-# 连不上的地址不必再花一整轮超时去确认，测出来的时延也供其它域名复用。
-PROBE_SHORTLIST = 6
-PROBE_BACKFILL = 12
-TCP_PROBE_TIMEOUT = 1.2
-PROBE_FAST_MS = 120.0
-PROBE_GOOD_MS = 400.0
-PROBE_ENOUGH = 1
-PROBE_BUDGET = 2.5
-LATENCY_TTL_OK = 300.0
-LATENCY_TTL_BAD = 60.0
-
-# 启动预热时，缓存里的地址只做一次握手确认，不必重新优选
-WARM_TLS_TIMEOUT = 2.0
-
-# 握手套件拆分：按服务名整段匹配的拦截在看到完整域名之前就会放行
-EVASION_MODES = ("split", "deep", "multi")
-FRAG_DELAY_MS = (8, 22)
-FRAG_PROBE_LIMIT = 6
-FRAG_HELLO_LIMIT = 32 * 1024
-
-DOMAIN_GROUPS: dict[str, list[str]] = {
-    "网页": [
-        "github.com",
-        "gist.github.com",
-        "api.github.com",
-    ],
-    "静态资源": [
-        "github.githubassets.com",
-        "collector.github.com",
-        "avatars.githubusercontent.com",
-        "camo.githubusercontent.com",
-        "favicons.githubusercontent.com",
-    ],
-    "下载": [
-        "raw.githubusercontent.com",
-        "gist.githubusercontent.com",
-        "codeload.github.com",
-        "objects.githubusercontent.com",
-        "media.githubusercontent.com",
-        "user-images.githubusercontent.com",
-        "private-user-images.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-        "github-releases.githubusercontent.com",
-    ],
-}
-
-# 少数网络会把解析出来的地址整段挡掉，这几条 GitHub 自己的老地址
-# 常常还能通，只作为额外候选，最终仍要经过试用与内容校验
-STATIC_FALLBACK_IPS: dict[str, tuple[str, ...]] = {
-    "github.com": (
-        "140.82.112.3",
-        "140.82.112.4",
-        "140.82.113.3",
-        "140.82.114.3",
-        "140.82.121.3",
-    ),
-    "api.github.com": (
-        "140.82.112.6",
-        "140.82.113.6",
-        "140.82.114.6",
-    ),
-}
-
-GITHUB_SUFFIXES = (
-    ".github.com",
-    ".githubusercontent.com",
-    ".githubassets.com",
-    ".github.io",
-    ".github.dev",
-    ".ghcr.io",
-    ".githubapp.com",
-    ".githubcopilot.com",
-)
-
+BUF_SIZE = 64 * 1024
+CLIENT_IDLE_TIMEOUT = 120.0
+HEAD_TIMEOUT = 30.0
+CONNECT_TIMEOUT = 10.0
+SPEED_CONNECT_TIMEOUT = 5.0
+DNS_RESOLVE_TIMEOUT = 4.0
+TLS_HANDSHAKE_TIMEOUT = 10.0
+MAX_IP_COUNT = 3
+MAX_CANDIDATES = 8
+DOMAIN_ADDRESS_TTL = 600.0
+ELAPSED_TTL_OK = 300.0
+ELAPSED_TTL_BAD = 60.0
+DNS_TTL_MIN = 30.0
+DNS_TTL_MAX = 600.0
+STATE_TTL = 300.0
+REFRESH_PAUSE = 1.0
 CORE_DOMAINS: tuple[str, ...] = (
     "github.com",
     "api.github.com",
@@ -111,85 +52,136 @@ CORE_DOMAINS: tuple[str, ...] = (
     "raw.githubusercontent.com",
     "codeload.github.com",
     "objects.githubusercontent.com",
+)
+@dataclass(frozen=True, slots=True)
+class DomainConfig:
+    tls_sni: bool = False
+    tls_sni_pattern: str = ""
+    tls_ignore_name_mismatch: bool = False
+    ip: str = ""
+    timeout: float = 0.0
+    destination: str = ""
+    status: int = 0
+    content_type: str = ""
+    content_value: str = ""
+    def sni_for(self, domain: str, address: str = "") -> str | None:
+        if not self.tls_sni:
+            return None
+        pattern = self.tls_sni_pattern or "@domain"
+        value = pattern
+        if "@domain" in value:
+            value = value.replace("@domain", domain)
+        if "@ipaddress" in value:
+            value = value.replace("@ipaddress", address)
+        if "@random" in value:
+            value = value.replace("@random", str(int.from_bytes(os.urandom(4), "big")))
+        return value or None
+DEFAULT_DOMAIN_CONFIG = DomainConfig(tls_sni=True)
+DOMAIN_CONFIGS: dict[str, DomainConfig] = {
+    "github.com": DomainConfig(tls_sni=False),
+    "api.github.com": DomainConfig(tls_sni=False),
+    "githubstatus.com": DomainConfig(tls_sni=False),
+    "gist.github.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "vscode-auth.github.com": DomainConfig(tls_sni=True),
+    "*.github.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.github.io": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.githubapp.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.githubassets.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.githubusercontent.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.nuget.org": DomainConfig(tls_sni=True),
+    "*.maven.org": DomainConfig(tls_sni=True),
+}
+HOSTS_DOMAINS: tuple[str, ...] = (
+    "github.com",
+    "www.github.com",
+    "api.github.com",
+    "gist.github.com",
+    "githubstatus.com",
+    "vscode-auth.github.com",
+    "github.githubassets.com",
+    "collector.github.com",
+    "avatars.githubusercontent.com",
+    "camo.githubusercontent.com",
+    "favicons.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "media.githubusercontent.com",
     "user-images.githubusercontent.com",
+    "private-user-images.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
 )
-
-_CORE_SET = frozenset(CORE_DOMAINS)
-
-
-def is_core_domain(host: str) -> bool:
-    return (host or "").lower().strip(".") in _CORE_SET
-
-
-_ROOT_HOSTS = frozenset(
-    ("github.com", "githubusercontent.com", "githubassets.com", "github.io",
-     "ghcr.io", "github.dev", "githubapp.com", "githubcopilot.com")
+WILDCARD_DOMAINS: tuple[str, ...] = (
+    "*.github.com",
+    "*.githubusercontent.com",
+    "*.githubassets.com",
+    "*.github.io",
+    "*.githubapp.com",
 )
-
-
-def builtin_domains() -> list[str]:
-    seen: dict[str, None] = {}
-    for domains in DOMAIN_GROUPS.values():
-        for d in domains:
-            seen.setdefault(d, None)
-    return list(seen)
-
-
-def core_domains() -> list[str]:
-    return [d for d in builtin_domains() if d in _CORE_SET]
-
-
-def is_github_host(host: str) -> bool:
-    host = (host or "").lower().strip(".")
-    if host in _ROOT_HOSTS:
-        return True
-    return host.endswith(GITHUB_SUFFIXES)
-
-
-# 域名查询不可靠的网络里，可以自己指定地址：
-# {"github.com": {"ips": ["140.82.112.3"]}, "raw.githubusercontent.com": {"mode": "multi"}}
-HINTS_FILE = HOME_DIR / "domains.json"
-
-
-@dataclass(slots=True)
-class DomainHint:
-    ips: tuple[str, ...] = ()
-    mode: str = ""
-
-
-def _parse_hint(raw: object) -> DomainHint | None:
-    ips: list[str] = []
-    mode = ""
-    if isinstance(raw, str):
-        ips = [raw]
-    elif isinstance(raw, list):
-        ips = [str(item) for item in raw]
-    elif isinstance(raw, dict):
-        value = raw.get("ips") or raw.get("ip") or ()
-        if isinstance(value, str):
-            ips = [value]
-        elif isinstance(value, (list, tuple)):
-            ips = [str(item) for item in value]
-        mode = str(raw.get("mode") or "").strip().lower()
-
-    clean: list[str] = []
-    for ip in ips:
+class DomainPattern:
+    __slots__ = ("text", "_regex", "key")
+    def __init__(self, text: str) -> None:
+        self.text = text
+        escaped = re.escape(text).replace(r"\*", r"[^\.]*")
+        self._regex = re.compile("^" + escaped + "$", re.IGNORECASE)
+        segments = text.split(".")
+        self.key = (
+            len(segments),
+            tuple(seg.replace("*", "\uffff") for seg in reversed(segments)),
+        )
+    def match(self, domain: str) -> bool:
+        return self._regex.match(domain) is not None
+    def __repr__(self) -> str:
+        return f"DomainPattern({self.text!r})"
+class DomainSet:
+    def __init__(self, configs: dict[str, DomainConfig] | None = None) -> None:
+        source = DOMAIN_CONFIGS if configs is None else configs
+        self._items = sorted(
+            ((DomainPattern(text), cfg) for text, cfg in source.items()),
+            key=lambda item: item[0].key,
+        )
+        self._cache: dict[str, DomainConfig | None] = {}
+    def get(self, domain: str) -> DomainConfig | None:
+        domain = (domain or "").strip().lower().rstrip(".")
+        if not domain:
+            return None
+        if domain in self._cache:
+            return self._cache[domain]
+        found: DomainConfig | None = None
+        for pattern, cfg in self._items:
+            if pattern.match(domain):
+                found = cfg
+                break
+        if len(self._cache) > 4096:
+            self._cache.clear()
+        self._cache[domain] = found
+        return found
+    def match(self, domain: str) -> bool:
+        return self.get(domain) is not None
+    def config_or_default(self, domain: str) -> DomainConfig:
+        return self.get(domain) or DEFAULT_DOMAIN_CONFIG
+    @property
+    def patterns(self) -> list[str]:
+        return [pattern.text for pattern, _ in self._items]
+def _can_bind(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
-            clean.append(str(ipaddress.ip_address(ip.strip())))
-        except ValueError:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+def pick_port(base: int, used: set[int]) -> int:
+    for port in range(base, 65536):
+        if port in used:
             continue
-    if mode and mode not in ("direct", *EVASION_MODES):
-        mode = ""
-    if not clean and not mode:
-        return None
-    return DomainHint(ips=tuple(clean), mode=mode)
-
-
-_hints_memo: tuple[float, dict[str, DomainHint]] | None = None
-
-
-def domain_hints() -> dict[str, DomainHint]:
+        if _can_bind(port):
+            return port
+    raise RuntimeError(f"从 {base} 起找不到可用端口")
+HINTS_FILE = HOME_DIR / "domains.json"
+_hints_memo: tuple[float, dict[str, tuple[str, ...]]] | None = None
+def domain_hints() -> dict[str, tuple[str, ...]]:
     global _hints_memo
     try:
         stamp = HINTS_FILE.stat().st_mtime
@@ -198,26 +190,29 @@ def domain_hints() -> dict[str, DomainHint]:
         return {}
     if _hints_memo is not None and _hints_memo[0] == stamp:
         return _hints_memo[1]
-
-    hints: dict[str, DomainHint] = {}
+    hints: dict[str, tuple[str, ...]] = {}
     try:
         with open(HINTS_FILE, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         payload = {}
     if isinstance(payload, dict):
         for host, raw in payload.items():
-            name = str(host).strip().lower().strip(".")
-            hint = _parse_hint(raw)
-            if name and hint is not None:
-                hints[name] = hint
+            name = str(host).strip().lower().rstrip(".")
+            value = raw.get("ips") or raw.get("ip") if isinstance(raw, dict) else raw
+            if isinstance(value, str):
+                value = [value]
+            if not isinstance(value, (list, tuple)):
+                continue
+            addresses: list[str] = []
+            for item in value:
+                try:
+                    addresses.append(str(ipaddress.ip_address(str(item).strip())))
+                except ValueError:
+                    continue
+            if name and addresses:
+                hints[name] = tuple(addresses)
     _hints_memo = (stamp, hints)
     return hints
-
-
 def hint_ips(host: str) -> tuple[str, ...]:
-    return domain_hints().get((host or "").lower().strip("."), DomainHint()).ips
-
-
-def hint_mode(host: str) -> str:
-    return domain_hints().get((host or "").lower().strip("."), DomainHint()).mode
+    return domain_hints().get((host or "").lower().rstrip("."), ())
