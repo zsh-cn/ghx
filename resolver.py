@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 import config
 from dnsclient import DnsClient
 from store import Endpoints
-COLD_TIMEOUT = 8.0
+COLD_TIMEOUT = 12.0
 class DomainResolver:
     def __init__(
         self,
@@ -30,6 +30,14 @@ class DomainResolver:
         self._refresh_task: asyncio.Task | None = None
     def addresses(self, host: str) -> list[str]:
         return list(self._addresses.get((host or "").lower().rstrip("."), ()))
+    def invalidate(self, host: str) -> None:
+        host = (host or "").strip().lower().rstrip(".")
+        if not host:
+            return
+        self._addresses.pop(host, None)
+        for key in [k for k in self._domain_address if k[0] == host]:
+            self._domain_address.pop(key, None)
+        self.dns.reset_state()
     async def resolve(self, host: str, port: int = 443) -> AsyncIterator[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -54,12 +62,16 @@ class DomainResolver:
                 addresses = self._addresses.get(host, [])
         for ip in addresses[: config.MAX_CANDIDATES]:
             yield ip
-    async def refresh(self, host: str, port: int = 443) -> list[str]:
+    async def refresh(self, host: str, port: int = 443, *, force: bool = False) -> list[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
             return []
         lock = self._locks.setdefault(host, asyncio.Lock())
         async with lock:
+            if not force:
+                existing = self._addresses.get(host)
+                if existing:
+                    return existing
             now = time.monotonic()
             candidates: dict[str, None] = {}
             for ip in self._addresses.get(host, ()):
@@ -141,7 +153,7 @@ class DomainResolver:
             async with gate:
                 if not self._closing:
                     try:
-                        await self.refresh(host, port)
+                        await self.refresh(host, port, force=True)
                     except Exception:
                         pass
                 done += 1
@@ -159,7 +171,7 @@ class DomainResolver:
                     if self._closing:
                         return
                     try:
-                        await self.refresh(host)
+                        await self.refresh(host, force=True)
                     except Exception:
                         pass
                 self.endpoints.save()

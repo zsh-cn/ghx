@@ -4,14 +4,20 @@ import json
 import os
 import re
 import socket
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 VERSION = "2.0.0"
+def app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
 def _state_home() -> Path:
     override = os.environ.get("GHX_HOME")
     if override:
         return Path(override).expanduser().resolve()
-    return Path.home() / ".ghx"
+    return app_dir()
 HOME_DIR = _state_home()
 USAGE_FILE = HOME_DIR / "usage.json"
 ENDPOINTS_FILE = HOME_DIR / "endpoints.json"
@@ -41,6 +47,7 @@ ELAPSED_TTL_OK = 300.0
 ELAPSED_TTL_BAD = 60.0
 DNS_TTL_MIN = 30.0
 DNS_TTL_MAX = 600.0
+DNS_EMPTY_TTL = 2.0
 STATE_TTL = 300.0
 REFRESH_PAUSE = 1.0
 CORE_DOMAINS: tuple[str, ...] = (
@@ -179,6 +186,68 @@ def pick_port(base: int, used: set[int]) -> int:
         if _can_bind(port):
             return port
     raise RuntimeError(f"从 {base} 起找不到可用端口")
+BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
+    "release-assets.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "objects.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "raw.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "gist.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "media.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "avatars.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "camo.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "user-images.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "private-user-images.githubusercontent.com": (
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ),
+    "github-releases.githubusercontent.com": (
+        "185.199.108.154",
+        "185.199.109.154",
+        "185.199.110.154",
+        "185.199.111.154",
+    ),
+}
 HINTS_FILE = HOME_DIR / "domains.json"
 _hints_memo: tuple[float, dict[str, tuple[str, ...]]] | None = None
 def domain_hints() -> dict[str, tuple[str, ...]]:
@@ -215,4 +284,17 @@ def domain_hints() -> dict[str, tuple[str, ...]]:
     _hints_memo = (stamp, hints)
     return hints
 def hint_ips(host: str) -> tuple[str, ...]:
-    return domain_hints().get((host or "").lower().rstrip("."), ())
+    host = (host or "").lower().rstrip(".")
+    user = domain_hints().get(host, ())
+    builtin = BUILTIN_HINTS.get(host, ())
+    if not user:
+        return builtin
+    if not builtin:
+        return user
+    merged = list(user)
+    seen = set(user)
+    for ip in builtin:
+        if ip not in seen:
+            seen.add(ip)
+            merged.append(ip)
+    return tuple(merged)

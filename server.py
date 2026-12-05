@@ -456,6 +456,7 @@ class GhxServer:
                 continue
             return Conn(reader, writer, tls)
         detail = errors[-1] if errors else "没有可用地址"
+        self.resolver.invalidate(host)
         raise ProxyError(502, f"无法连接 {host}（{detail}）")
     @staticmethod
     def _verify_peer(tls: TlsStream, host: str, cfg: config.DomainConfig) -> None:
@@ -562,6 +563,7 @@ class GhxServer:
             break
         if upstream is None:
             detail = errors[-1] if errors else "没有可用地址"
+            self.resolver.invalidate(host)
             await client.write(_error_response(502, f"无法连接 {host}:{port}（{detail}）"))
             return
         await client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -585,6 +587,7 @@ class GhxServer:
                 upstream = self._track(Conn(u_reader, u_writer))
                 break
             if upstream is None:
+                self.resolver.invalidate(host)
                 return
             await self._pump(client, upstream)
         except (asyncio.TimeoutError, ConnectionError, OSError):

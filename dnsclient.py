@@ -53,7 +53,7 @@ class _Pool:
         future: asyncio.Future = loop.create_future()
         self._jobs.put((fn, args, loop, future))
         return await future
-_POOL = _Pool()
+_POOL = _Pool(size=16)
 DOH_SERVERS: tuple[tuple[str, str], ...] = (
     ("doh.pub", "https://doh.pub/dns-query"),
     ("alidns", "https://dns.alidns.com/resolve"),
@@ -145,13 +145,19 @@ class DnsClient:
                 self._mark(server, False)
                 raise DnsError(f"{server}: {exc}") from exc
             self._mark(server, True)
-            ttl = max(config.DNS_TTL_MIN, min(config.DNS_TTL_MAX, ttl))
-            self._lookups[key] = (addresses, time.monotonic() + ttl)
+            if addresses:
+                ttl = max(config.DNS_TTL_MIN, min(config.DNS_TTL_MAX, ttl))
+                self._lookups[key] = (addresses, time.monotonic() + ttl)
+            else:
+                self._lookups[key] = (addresses, time.monotonic() + config.DNS_EMPTY_TTL)
             if len(self._lookups) > 4096:
                 self._lookups.clear()
             return addresses
     def servers(self) -> list[str]:
         return [name for name, _ in DOH_SERVERS] + [SYSTEM_SERVER]
+    def reset_state(self) -> None:
+        self._state.clear()
+        self._lookups.clear()
     async def resolve(self, domain: str) -> list[str]:
         servers = [name for name in self.servers() if self._available(name)]
         if not servers:

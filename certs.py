@@ -20,6 +20,13 @@ FALLBACK_NAME = "ghx-local"
 class CertError(RuntimeError):
     pass
 def find_openssl() -> str | None:
+    for base in (getattr(sys, "_MEIPASS", None), str(config.app_dir())):
+        if not base:
+            continue
+        for name in ("openssl.exe", "openssl/openssl.exe"):
+            path = Path(base) / name
+            if path.is_file():
+                return str(path)
     found = shutil.which("openssl")
     if found:
         return found
@@ -54,6 +61,15 @@ def find_openssl() -> str | None:
     return None
 def _no_window() -> int:
     return 0x08000000 if sys.platform == "win32" else 0
+def _openssl_env() -> dict[str, str]:
+    env = os.environ.copy()
+    base = Path(getattr(sys, "_MEIPASS", None) or config.app_dir())
+    for candidate in (base / "openssl" / "openssl.cnf", base / "openssl.cnf"):
+        if candidate.is_file():
+            env["OPENSSL_CONF"] = str(candidate)
+            break
+    return env
+
 def _run(args: list[str], *, timeout: float = 60.0) -> str:
     try:
         proc = subprocess.run(
@@ -64,6 +80,7 @@ def _run(args: list[str], *, timeout: float = 60.0) -> str:
             errors="replace",
             timeout=timeout,
             creationflags=_no_window(),
+            env=_openssl_env(),
         )
     except FileNotFoundError as exc:
         raise CertError("找不到 openssl，请安装 Git for Windows 后重试") from exc
