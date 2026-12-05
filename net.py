@@ -199,6 +199,8 @@ DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 QUERY_TIMEOUT = 6.0
 RESOLVE_BUDGET = 8.0
+# 有一家先答上来之后，再给其它几家这么久，等不到的就不再陪着等
+RESOLVE_GRACE = 0.6
 
 
 class DnsError(RuntimeError):
@@ -269,10 +271,27 @@ async def resolve_dns(domain: str) -> dict[str, list[str]]:
                 if source not in bucket:
                     bucket.append(source)
 
-    done, pending = await asyncio.wait(
-        set(by_task), timeout=RESOLVE_BUDGET, return_when=asyncio.ALL_COMPLETED
-    )
-    absorb(done)
+    # 谁先答上来先用谁：几家都问，但不陪最慢的一家一起等到超时
+    pending: set[asyncio.Task] = set(by_task)
+    deadline = time.monotonic() + RESOLVE_BUDGET
+    while pending and not merged:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        done, pending = await asyncio.wait(
+            pending, timeout=left, return_when=asyncio.FIRST_COMPLETED
+        )
+        absorb(done)
+        if not done:
+            break
+
+    if pending and merged:
+        left = min(RESOLVE_GRACE, deadline - time.monotonic())
+        if left > 0:
+            done, pending = await asyncio.wait(
+                pending, timeout=left, return_when=asyncio.ALL_COMPLETED
+            )
+            absorb(done)
 
     for task in pending:
         task.cancel()
@@ -325,17 +344,98 @@ class SniBlocked(RuntimeError):
 
 _HANDSHAKE_ONLY = ("超时", "连接被重置", "TLS 失败", "对端在 HTTP 层直接断开", "网络错误")
 
+# 这类失败再等一轮超时也不会有别的结果，直接放过这个地址
+_HARD_FAILURES = ("超时", "连接被拒绝", "网络错误")
 
-async def _tcp_reachable(ip: str, timeout: float = 3.0) -> bool:
+
+class LatencyTable:
+    """地址的建连时延，跨域名共用一份。
+
+    同一个地址在不同域名下没有区别，不必为每个域名重新测一遍；
+    刚刚连不上的地址，短时间内也不用反复去试。
+    """
+
+    __slots__ = ("_ok", "_bad", "ttl_ok", "ttl_bad")
+
+    def __init__(
+        self,
+        ttl_ok: float = config.LATENCY_TTL_OK,
+        ttl_bad: float = config.LATENCY_TTL_BAD,
+    ) -> None:
+        self._ok: dict[str, tuple[float, float]] = {}
+        self._bad: dict[str, float] = {}
+        self.ttl_ok = ttl_ok
+        self.ttl_bad = ttl_bad
+
+    def lookup(self, ip: str) -> float | None:
+        hit = self._ok.get(ip)
+        if hit is None:
+            return None
+        if time.monotonic() - hit[0] > self.ttl_ok:
+            self._ok.pop(ip, None)
+            return None
+        return hit[1]
+
+    def is_dead(self, ip: str) -> bool:
+        stamp = self._bad.get(ip)
+        if stamp is None:
+            return False
+        if time.monotonic() - stamp > self.ttl_bad:
+            self._bad.pop(ip, None)
+            return False
+        return True
+
+    def record(self, ip: str, rtt: float | None) -> None:
+        if rtt is None:
+            self._ok.pop(ip, None)
+            self._bad[ip] = time.monotonic()
+        else:
+            self._bad.pop(ip, None)
+            self._ok[ip] = (time.monotonic(), rtt)
+
+    def clear(self) -> None:
+        self._ok.clear()
+        self._bad.clear()
+
+
+_LATENCY = LatencyTable()
+
+
+async def _tcp_rtt(ip: str, timeout: float) -> float | None:
+    started = time.perf_counter()
     try:
         _, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, PROBE_PORT), timeout=timeout
         )
     except (asyncio.TimeoutError, OSError):
+        return None
+    rtt = (time.perf_counter() - started) * 1000.0
+    writer.close()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+    return rtt
+
+
+async def _tcp_reachable(ip: str, timeout: float = 3.0) -> bool:
+    return await _tcp_rtt(ip, timeout) is not None
+
+
+async def _tls_ready(
+    ip: str, domain: str, timeout: float = config.WARM_TLS_TIMEOUT
+) -> bool:
+    """只做一次握手，确认这个地址确实在服务该域名，且证书对得上。"""
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                host=ip, port=PROBE_PORT, ssl=_SSL_CTX, server_hostname=domain
+            ),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, OSError, ssl.SSLError):
         return False
     writer.close()
     with contextlib.suppress(Exception):
-        await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+        await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
     return True
 
 
@@ -508,14 +608,27 @@ async def probe_ip(
 
     for _ in range(max(1, samples)):
         try:
-            handshake_ms = await _probe_once(ip, domain)
+            # 一次探测里握手、写请求、读响应各有各的超时，加起来可能拖很久；
+            # 从外面再卡一道总时长
+            handshake_ms = await asyncio.wait_for(
+                _probe_once(ip, domain), timeout=config.PROBE_TIMEOUT
+            )
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             last_error = _describe(exc)
+            # 连不上就是连不上，再花一整轮超时重试没有意义；
+            # 被重置这类失败很快，多试一次也许就通了
+            if any(key in last_error for key in _HARD_FAILURES):
+                break
             continue
         if best is None or handshake_ms < best:
             best = handshake_ms
+        # 已经足够快，不必再采第二个样本
+        if best <= config.PROBE_FAST_MS:
+            break
 
     if best is None:
         return ProbeResult(ip=ip, ok=False, error=last_error or "不可达")
@@ -536,6 +649,54 @@ async def probe_domain(
 
     results = await asyncio.gather(*(guarded(ip) for ip in ips))
     return sorted(results, key=lambda r: (not r.ok, r.total_ms))
+
+
+async def probe_shortlist(
+    domain: str,
+    ips: list[str],
+    *,
+    samples: int = 1,
+    need: int = config.PROBE_ENOUGH,
+    good_ms: float = config.PROBE_GOOD_MS,
+    budget: float = config.PROBE_BUDGET,
+) -> list[ProbeResult]:
+    """并发探测，边测边收。
+
+    已经有足够多、足够快的可用地址时就收工，不再陪还在磨蹭的地址等下去；
+    到总预算还没凑齐，也一样收手，剩下的留给备用队列。
+    """
+    limit = asyncio.Semaphore(max(1, config.PROBE_CONCURRENCY))
+
+    async def guarded(ip: str) -> ProbeResult:
+        async with limit:
+            return await probe_ip(domain, ip, samples=samples)
+
+    tasks = [asyncio.create_task(guarded(ip)) for ip in ips]
+    pending: set[asyncio.Task] = set(tasks)
+    collected: list[ProbeResult] = []
+    deadline = time.monotonic() + budget
+
+    try:
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            finished, pending = await asyncio.wait(
+                pending, timeout=left, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in finished:
+                if not task.cancelled() and task.exception() is None:
+                    collected.append(task.result())
+            good = [r for r in collected if r.ok]
+            if len(good) >= need and min(r.total_ms for r in good) <= good_ms:
+                break
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    return sorted(collected, key=lambda r: (not r.ok, r.total_ms))
 
 
 async def _probe_frag_once(ip: str, domain: str, mode: str) -> float:
@@ -579,6 +740,8 @@ async def _probe_frag_once(ip: str, domain: str, mode: str) -> float:
 async def probe_ip_frag(domain: str, ip: str, mode: str) -> ProbeResult:
     try:
         handshake_ms = await _probe_frag_once(ip, domain, mode)
+    except asyncio.CancelledError:
+        raise
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
@@ -600,8 +763,12 @@ async def probe_domain_frag(
 
 
 CANDIDATE_LIMIT = 8
-OFFICIAL_FALLBACK_LIMIT = 64
-OFFICIAL_FALLBACK_BATCH = 32
+COLD_WAIT = 2.0
+COLD_PATIENCE = 5.0
+OFFICIAL_FALLBACK_LIMIT = 32
+OFFICIAL_FALLBACK_BATCH = 16
+# 兜底地址池是一个个试出来的，试到这么久还没命中就先交还给浏览器
+FALLBACK_BUDGET = 5.0
 
 SNI_BLOCK_TTL = 1800.0
 SNI_BLOCK_MIN_PROBES = 16
@@ -700,6 +867,9 @@ class IpResolver:
         host = (host or "").strip().lower().rstrip(".")
         if not config.is_github_host(host):
             return "direct"
+        forced = config.hint_mode(host)
+        if forced:
+            return forced
         entry = self.cache.fresh(host, self.ttl)
         return (entry.mode if entry else "") or "direct"
 
@@ -756,7 +926,21 @@ class IpResolver:
             entry = self.cache.fresh(host, self.ttl)
             if entry:
                 return entry
-        return await self._join_refresh(host, samples=samples)
+        # 优选的活由自己的任务跑，等待方中途放弃（比如预热到点）不影响它继续做
+        return await asyncio.shield(self._join_refresh(host, samples=samples))
+
+    async def warm(self, host: str) -> CacheEntry | None:
+        """启动预热：缓存还新鲜就沿用，只花一次握手确认地址仍然可用。
+
+        每次启动都重新解析、重新探测全部候选没有必要；域名与地址的对应
+        关系保留一段时间，过期或失效了才重新挑。
+        """
+        entry = self.cache.fresh(host, self.ttl)
+        if entry is not None:
+            if entry.mode != "direct" or await _tls_ready(entry.ip, host):
+                return entry
+            self.log(f"{host} 缓存的 {entry.ip} 已不可用，重新优选")
+        return await asyncio.shield(self._join_refresh(host, samples=1))
 
     async def candidates(self, host: str) -> list[str]:
         host = host.strip().lower().rstrip(".")
@@ -770,16 +954,38 @@ class IpResolver:
 
         entry = self.cache.fresh(host, self.ttl)
         if entry is None:
-            try:
-                entry = await asyncio.shield(self._join_refresh(host))
-            except Exception:
-                entry = self.cache.get(host)
+            entry = await self._cold_candidates(host)
         if entry is None:
             ip = await self._system_resolve(host)
             return [ip] if ip else []
 
         ordered = [entry.ip] + [ip for ip in entry.candidates if ip != entry.ip]
         return ordered[:CANDIDATE_LIMIT]
+
+    async def _cold_candidates(self, host: str) -> CacheEntry | None:
+        """还没有优选结果时怎么办。
+
+        一条连接不该为了等优选干站十几秒：先等一小会儿，选不出来就先用
+        手头能用的（哪怕是旧记录）；要是连旧记录都没有，再耐心等一会儿，
+        空手回去对谁都没好处。
+        """
+        task = self._join_refresh(host)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=COLD_WAIT)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            return self.cache.get(host)
+
+        entry = self.cache.get(host)
+        if entry is not None:
+            return entry
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(task), timeout=COLD_PATIENCE
+            )
+        except Exception:
+            return None
 
     def start_auto_refresh(self) -> None:
         async def runner() -> None:
@@ -791,13 +997,19 @@ class IpResolver:
                     for entry in self.cache.snapshot().values()
                     if now - entry.updated > self.ttl * 0.75
                 ]
-                for host in stale:
-                    try:
-                        await self._join_refresh(host)
-                    except Exception as exc:
-                        self.log(f"续期失败 {host}: {exc}")
-                if stale:
-                    self.cache.save()
+                if not stale:
+                    continue
+                gate = asyncio.Semaphore(4)
+
+                async def renew(host: str) -> None:
+                    async with gate:
+                        try:
+                            await self._join_refresh(host)
+                        except Exception as exc:
+                            self.log(f"续期失败 {host}: {exc}")
+
+                await asyncio.gather(*(renew(host) for host in stale))
+                self.cache.save(force=True)
 
         self._spawn(runner())
 
@@ -886,11 +1098,16 @@ class IpResolver:
         checks = await asyncio.gather(*(_tcp_reachable(ip, 2.0) for ip in sample))
         return any(checks)
 
-    async def _try_evasion(self, host: str, ips: list[str]) -> list[ProbeResult]:
+    async def _try_evasion(
+        self,
+        host: str,
+        ips: list[str],
+        modes: tuple[str, ...] = config.EVASION_MODES,
+    ) -> list[ProbeResult]:
         pool = [ip for ip in dict.fromkeys(ips)][:config.FRAG_PROBE_LIMIT]
         if not pool:
             return []
-        for mode in config.EVASION_MODES:
+        for mode in modes:
             hits = [r for r in await probe_domain_frag(host, pool, mode) if r.ok]
             if hits:
                 self.log(
@@ -899,11 +1116,42 @@ class IpResolver:
                 return hits
         return []
 
+    async def _rank(self, ips: list[str]) -> list[str]:
+        """按时延给候选排队。
+
+        测过的地址直接沿用结果，没测过的当场建一次连接量一量；连不上的
+        排到最后，但仍留在队列里——建连失败有时只是这一下不通，稍后还要试。
+        """
+        measured: dict[str, float] = {}
+        pending: list[str] = []
+        for ip in dict.fromkeys(ips):
+            if not ip:
+                continue
+            rtt = _LATENCY.lookup(ip)
+            if rtt is not None:
+                measured[ip] = rtt
+            elif not _LATENCY.is_dead(ip):
+                pending.append(ip)
+
+        if pending:
+            limit = asyncio.Semaphore(max(1, config.PROBE_CONCURRENCY))
+
+            async def measure(ip: str) -> tuple[str, float | None]:
+                async with limit:
+                    return ip, await _tcp_rtt(ip, config.TCP_PROBE_TIMEOUT)
+
+            for ip, rtt in await asyncio.gather(*(measure(ip) for ip in pending)):
+                _LATENCY.record(ip, rtt)
+                if rtt is not None:
+                    measured[ip] = rtt
+
+        alive = sorted(measured, key=lambda ip: measured[ip])
+        return alive + [ip for ip in dict.fromkeys(ips) if ip and ip not in measured]
+
     async def _probe_fallback(
         self,
         host: str,
         results: list[ProbeResult],
-        sample_count: int,
     ) -> list[ProbeResult]:
         fallback = self._fallback_ips(host, exclude={r.ip for r in results})
         if not fallback:
@@ -915,9 +1163,12 @@ class IpResolver:
         cap = min(OFFICIAL_FALLBACK_LIMIT, len(fallback))
         start = 0
         now = time.time()
+        deadline = time.monotonic() + FALLBACK_BUDGET
         while start < cap:
             chunk = fallback[start:start + OFFICIAL_FALLBACK_BATCH]
-            extra = await probe_domain(host, chunk, samples=sample_count)
+            extra = await probe_shortlist(
+                host, chunk, samples=1, need=1, budget=config.PROBE_BUDGET
+            )
             results.extend(extra)
 
             hit = [r for r in extra if r.ok]
@@ -925,6 +1176,12 @@ class IpResolver:
                 for r in hit:
                     self._fallback_ok[r.ip] = now
                 return hit
+
+            if time.monotonic() > deadline:
+                self.log(
+                    f"{host} 兜底地址池试了 {start + len(chunk)} 个仍未命中，先交还给浏览器"
+                )
+                break
 
             if self._looks_like_sni_block(results):
                 pool = _evasion_pool(results)
@@ -942,11 +1199,6 @@ class IpResolver:
                     )
 
             start += OFFICIAL_FALLBACK_BATCH
-            if start >= cap and cap < len(fallback):
-                self.log(
-                    f"{host} 前 {cap} 个官方 /32 都不通，扩大到全部 {len(fallback)} 个"
-                )
-                cap = len(fallback)
         return []
 
     async def _refresh(self, host: str, *, samples: int | None = None) -> CacheEntry | None:
@@ -968,14 +1220,46 @@ class IpResolver:
             for neighbor in _neighbor_ips(ip):
                 if neighbor not in ips:
                     ips.append(neighbor)
+        for ip in reversed(config.hint_ips(host)):
+            if ip in ips:
+                ips.remove(ip)
+            ips.insert(0, ip)
         for ip in config.STATIC_FALLBACK_IPS.get(host, ()):
             if ip not in ips:
                 ips.append(ip)
         sample_count = samples or config.PROBE_SAMPLES
 
-        results = (
-            await probe_domain(host, ips, samples=sample_count) if ips else []
-        )
+        # 先按 TCP 时延排队，只把最靠前的几个拿去做完整的握手与内容校验；
+        # 后面的留作备用，前几个都不行时再补一批
+        ranked = await self._rank(ips)
+        shortlist = ranked[:config.PROBE_SHORTLIST]
+        # 一个都建不起连接时，握手再怎么试也没用，直接去官方地址池找
+        connected = any(_LATENCY.lookup(ip) is not None for ip in shortlist)
+
+        forced = config.hint_mode(host)
+        results: list[ProbeResult] = []
+        alive: list[ProbeResult] = []
+        if forced and forced != "direct":
+            alive = await self._try_evasion(host, ranked, modes=(forced,))
+            results.extend(alive)
+
+        if not alive and shortlist and connected:
+            batch = await probe_shortlist(host, shortlist, samples=sample_count)
+            results.extend(batch)
+            alive = [r for r in batch if r.ok]
+
+        rest = ranked[config.PROBE_SHORTLIST:]
+        if not alive and connected:
+            # 第一批没结果，可能只是慢了一拍：放宽到完整超时再试一遍，
+            # 顺带把后面的备用地址一起带上
+            batch = await probe_domain(
+                host, ranked[:config.PROBE_BACKFILL], samples=sample_count
+            )
+            results.extend(batch)
+            alive = [r for r in batch if r.ok]
+            if alive:
+                self.log(f"{host} 候选响应偏慢，放宽等待后选到 {alive[0].ip}")
+
         blocked = sum(
             1
             for r in results
@@ -984,10 +1268,8 @@ class IpResolver:
         if blocked:
             self.log(f"{host} 排除 {blocked} 个不服务该域名的 IP（拒绝页/健康检查/跳 github.com）")
 
-        alive = [r for r in results if r.ok]
-
-        if ips and self._frag_preferred(host):
-            hits = await self._try_evasion(host, _unserving_free(ips, results))
+        if ranked and self._frag_preferred(host):
+            hits = await self._try_evasion(host, _unserving_free(ranked, results))
             if hits:
                 alive = hits
                 results.extend(hits)
@@ -998,7 +1280,7 @@ class IpResolver:
                 alive = await self._try_evasion(host, pool)
 
         if not alive:
-            alive = await self._probe_fallback(host, results, sample_count)
+            alive = await self._probe_fallback(host, results)
         probed = len(results)
 
         if not alive:
@@ -1026,8 +1308,12 @@ class IpResolver:
             for r in results
             if not r.ok and not any(k in r.error for k in _UNSERVING_MARKERS)
         ]
+        # 还没精测但建连通了的地址，按快慢排在后面备用
+        for ip in rest:
+            if ip not in ordered:
+                ordered.append(ip)
         entry = self.cache.put(host, best.ip, best.total_ms, ordered, mode=best.mode)
-        self.cache.save()
+        self.cache.save(force=True)
         if entry.mode != prev_mode:
             self.on_mode(host, entry.mode)
         note = "" if best.mode == "direct" else f", 分片 {best.mode}"
@@ -1045,7 +1331,17 @@ class IpResolver:
             )
         except OSError:
             return None
-        return infos[0][4][0] if infos else None
+        for info in infos:
+            ip = info[4][0]
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            # 本机地址多半是 hosts 里留的旧记录，连过去只会落到自己身上
+            if addr.is_loopback or addr.is_unspecified:
+                continue
+            return ip
+        return None
 
 
 def all_domains() -> list[str]:

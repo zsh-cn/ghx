@@ -9,6 +9,8 @@ from pathlib import Path
 import config
 
 CACHE_VERSION = 4
+# 隧道一建立就会把刚用通的地址提到前面，这类改动攒一下再落盘
+CACHE_SAVE_INTERVAL = 3.0
 
 
 @dataclass(slots=True)
@@ -33,6 +35,7 @@ class Cache:
         self._entries: dict[str, CacheEntry] = {}
         self._blocked: dict[str, float] = {}
         self._dirty = False
+        self._last_save = 0.0
         self.load()
 
     def load(self) -> None:
@@ -65,8 +68,11 @@ class Cache:
             except (TypeError, ValueError):
                 continue
 
-    def save(self) -> None:
+    def save(self, *, force: bool = False) -> None:
         if not self._dirty:
+            return
+        now = time.time()
+        if not force and now - self._last_save < CACHE_SAVE_INTERVAL:
             return
         payload = {
             "version": CACHE_VERSION,
@@ -90,6 +96,7 @@ class Cache:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
             self._dirty = False
+            self._last_save = time.time()
         except OSError:
             pass
 

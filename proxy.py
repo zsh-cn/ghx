@@ -297,9 +297,21 @@ class ProxyServer:
         # 刚才失败的过程中，后台可能已经重新优选出一批新地址（做过内容校验），
         # 直接拿来抢跑，比再等一次完整探测快得多
         for _ in range(2):
-            fresh = [ip for ip in await self.resolver.candidates(host) if ip not in tried]
             left = deadline - time.monotonic()
-            if not fresh or left <= 0.5:
+            if left <= 0.5:
+                break
+            try:
+                # 拿候选地址也可能要等优选，别让等待把整个预算吃光
+                fresh = [
+                    ip
+                    for ip in await asyncio.wait_for(
+                        self.resolver.candidates(host), timeout=left
+                    )
+                    if ip not in tried
+                ]
+            except asyncio.TimeoutError:
+                break
+            if not fresh:
                 break
             tried.update(fresh)
             got = await self._race(
@@ -323,7 +335,13 @@ class ProxyServer:
                 )
             except Exception:
                 pass
-            fresh = await self.resolver.candidates(host)
+            try:
+                fresh = await asyncio.wait_for(
+                    self.resolver.candidates(host),
+                    timeout=max(0.5, deadline - time.monotonic()),
+                )
+            except asyncio.TimeoutError:
+                fresh = []
             got = await self._race(
                 port, hello, tail,
                 [(ip, self.resolver.mode_for(host)) for ip in fresh[:RACE_WIDTH]],

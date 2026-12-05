@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 
 def _state_home() -> Path:
@@ -23,6 +26,21 @@ PROBE_SAMPLES = 2
 PROBE_CONCURRENCY = 64
 DEFAULT_PORT = 7801
 MAX_HEADER = 64 * 1024
+
+# 先用 TCP 建连粗筛一遍，只把最靠前的几个拿去做完整的握手与内容校验。
+# 连不上的地址不必再花一整轮超时去确认，测出来的时延也供其它域名复用。
+PROBE_SHORTLIST = 6
+PROBE_BACKFILL = 12
+TCP_PROBE_TIMEOUT = 1.2
+PROBE_FAST_MS = 120.0
+PROBE_GOOD_MS = 400.0
+PROBE_ENOUGH = 1
+PROBE_BUDGET = 2.5
+LATENCY_TTL_OK = 300.0
+LATENCY_TTL_BAD = 60.0
+
+# 启动预热时，缓存里的地址只做一次握手确认，不必重新优选
+WARM_TLS_TIMEOUT = 2.0
 
 # 握手套件拆分：按服务名整段匹配的拦截在看到完整域名之前就会放行
 EVASION_MODES = ("split", "deep", "multi")
@@ -127,3 +145,79 @@ def is_github_host(host: str) -> bool:
     if host in _ROOT_HOSTS:
         return True
     return host.endswith(GITHUB_SUFFIXES)
+
+
+# 域名查询不可靠的网络里，可以自己指定地址：
+# {"github.com": {"ips": ["140.82.112.3"]}, "raw.githubusercontent.com": {"mode": "multi"}}
+HINTS_FILE = HOME_DIR / "domains.json"
+
+
+@dataclass(slots=True)
+class DomainHint:
+    ips: tuple[str, ...] = ()
+    mode: str = ""
+
+
+def _parse_hint(raw: object) -> DomainHint | None:
+    ips: list[str] = []
+    mode = ""
+    if isinstance(raw, str):
+        ips = [raw]
+    elif isinstance(raw, list):
+        ips = [str(item) for item in raw]
+    elif isinstance(raw, dict):
+        value = raw.get("ips") or raw.get("ip") or ()
+        if isinstance(value, str):
+            ips = [value]
+        elif isinstance(value, (list, tuple)):
+            ips = [str(item) for item in value]
+        mode = str(raw.get("mode") or "").strip().lower()
+
+    clean: list[str] = []
+    for ip in ips:
+        try:
+            clean.append(str(ipaddress.ip_address(ip.strip())))
+        except ValueError:
+            continue
+    if mode and mode not in ("direct", *EVASION_MODES):
+        mode = ""
+    if not clean and not mode:
+        return None
+    return DomainHint(ips=tuple(clean), mode=mode)
+
+
+_hints_memo: tuple[float, dict[str, DomainHint]] | None = None
+
+
+def domain_hints() -> dict[str, DomainHint]:
+    global _hints_memo
+    try:
+        stamp = HINTS_FILE.stat().st_mtime
+    except OSError:
+        _hints_memo = None
+        return {}
+    if _hints_memo is not None and _hints_memo[0] == stamp:
+        return _hints_memo[1]
+
+    hints: dict[str, DomainHint] = {}
+    try:
+        with open(HINTS_FILE, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    if isinstance(payload, dict):
+        for host, raw in payload.items():
+            name = str(host).strip().lower().strip(".")
+            hint = _parse_hint(raw)
+            if name and hint is not None:
+                hints[name] = hint
+    _hints_memo = (stamp, hints)
+    return hints
+
+
+def hint_ips(host: str) -> tuple[str, ...]:
+    return domain_hints().get((host or "").lower().strip("."), DomainHint()).ips
+
+
+def hint_mode(host: str) -> str:
+    return domain_hints().get((host or "").lower().strip("."), DomainHint()).mode

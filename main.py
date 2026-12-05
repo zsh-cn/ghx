@@ -25,7 +25,7 @@ MUTED = "#6b7280"
 WARMUP_TIMEOUT = 90.0
 WARMUP_CONCURRENCY = 8
 
-CORE_WARMUP_TIMEOUT = 30.0
+CORE_WARMUP_TIMEOUT = 8.0
 REST_WARMUP_CONCURRENCY = 3
 
 STOP_WATCHDOG_MS = 12000
@@ -166,7 +166,7 @@ class ProxyRunner(threading.Thread):
         except Exception:
             pass
         try:
-            cache.save()
+            cache.save(force=True)
         except Exception:
             pass
         self._stopped = True
@@ -180,7 +180,6 @@ class ProxyRunner(threading.Thread):
             progress=True,
             timeout=CORE_WARMUP_TIMEOUT,
             concurrency=WARMUP_CONCURRENCY,
-            force=True,
         )
 
     async def _warmup_rest(self) -> None:
@@ -194,13 +193,16 @@ class ProxyRunner(threading.Thread):
             pass
         if self._stop_requested:
             return
-        _, rest = net.split_domains()
+        core, rest = net.split_domains()
+        # 常用域名里刚才没赶上的，跟着后台这一批一起补上
+        pending = [
+            host for host in core if self.resolver.cache.fresh(host, self.resolver.ttl) is None
+        ]
         await self._run_warmup(
-            rest,
+            rest + pending,
             progress=False,
             timeout=WARMUP_TIMEOUT,
             concurrency=REST_WARMUP_CONCURRENCY,
-            force=False,
         )
 
     async def _run_warmup(
@@ -210,7 +212,6 @@ class ProxyRunner(threading.Thread):
         progress: bool,
         timeout: float | None,
         concurrency: int,
-        force: bool,
     ) -> None:
         if self.resolver is None or not targets:
             return
@@ -225,7 +226,8 @@ class ProxyRunner(threading.Thread):
             async with gate:
                 try:
                     if not self._stop_requested:
-                        await self.resolver.ensure(host, samples=1, force=force)
+                        # 缓存还新鲜就只确认一次，不再从头优选
+                        await self.resolver.warm(host)
                 except Exception:
                     pass
                 finally:
@@ -435,7 +437,7 @@ class GhxApp(tk.Tk):
                 "如果仍然无法上网，请重新点一次「一键加速」再停止。",
             )
 
-    def _apply_system_proxy(self, url: str) -> None:
+    def _apply_system_proxy(self, url: str, *, keep_state: bool = False) -> None:
         server = url[len("http://"):] if url.startswith("http://") else url
         pac_url = f"http://{server}{syscfg.PAC_PATH}"
         try:
@@ -448,7 +450,8 @@ class GhxApp(tk.Tk):
 
         syscfg.save_proxy_backup(before, server, mode=syscfg.MODE_PAC, pac_url=pac_url)
         self._boost_pending = False
-        self._set_boost_state("running")
+        if not keep_state:
+            self._set_boost_state("running")
 
         port = 0
         tail = server.rsplit(":", 1)
@@ -563,9 +566,16 @@ class GhxApp(tk.Tk):
         state, detail, uid = payload
         if self.proxy is not None and uid != self.proxy.uid:
             return
-        if state == "running":
+        if state == "listening":
+            # 端口一开就接管系统设置，常用服务的准备放到后面做：
+            # 浏览器不必等到全部优选完才能上网
+            if self._boost_pending and self._boost_state == "starting":
+                self._apply_system_proxy(detail, keep_state=True)
+        elif state == "running":
             if self._boost_pending and self._boost_state == "starting":
                 self._apply_system_proxy(detail)
+            elif self._boost_state == "starting":
+                self._set_boost_state("running")
         elif state == "error":
             self._boost_pending = False
             self._set_boost_state("error")
