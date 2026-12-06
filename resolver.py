@@ -100,9 +100,6 @@ class DomainResolver:
             ]
             pairs.sort(key=lambda item: item[1])
             ordered = [ip for ip, _ in pairs] or list(candidates)
-            preferred = [ip for ip in ordered if ip in hints]
-            if preferred:
-                ordered = preferred + [ip for ip in ordered if ip not in preferred]
             previous = self._addresses.get(host)
             self._addresses[host] = ordered
             self.endpoints.add(host)
