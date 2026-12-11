@@ -8,7 +8,10 @@ import config
 from dnsclient import DnsClient
 from store import Endpoints
 COLD_TIMEOUT = 12.0
+
+
 class DomainResolver:
+
     def __init__(
         self,
         endpoints: Endpoints | None = None,
@@ -28,8 +31,10 @@ class DomainResolver:
         self._locks: dict[str, asyncio.Lock] = {}
         self._closing = False
         self._refresh_task: asyncio.Task | None = None
+
     def addresses(self, host: str) -> list[str]:
         return list(self._addresses.get((host or "").lower().rstrip("."), ()))
+
     def invalidate(self, host: str) -> None:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -37,7 +42,8 @@ class DomainResolver:
         self._addresses.pop(host, None)
         for key in [k for k in self._domain_address if k[0] == host]:
             self._domain_address.pop(key, None)
-        self.dns.reset_state()
+        self.dns.invalidate(host)
+
     async def resolve(self, host: str, port: int = 443) -> AsyncIterator[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -62,6 +68,7 @@ class DomainResolver:
                 addresses = self._addresses.get(host, [])
         for ip in addresses[: config.MAX_CANDIDATES]:
             yield ip
+
     async def refresh(self, host: str, port: int = 443, *, force: bool = False) -> list[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -90,9 +97,12 @@ class DomainResolver:
                 candidates.setdefault(ip, None)
             if not candidates:
                 return self._addresses.get(host, [])
-            measured = await asyncio.gather(
-                *(self._measure(ip, port) for ip in candidates)
-            )
+            gate = asyncio.Semaphore(config.MEASURE_CONCURRENCY)
+
+            async def measure(ip: str) -> float | None:
+                async with gate:
+                    return await self._measure(ip, port)
+            measured = await asyncio.gather(*(measure(ip) for ip in candidates))
             pairs = [
                 (ip, elapsed)
                 for ip, elapsed in zip(candidates, measured)
@@ -108,6 +118,7 @@ class DomainResolver:
                 self.log(f"{host} -> [{top}]")
                 self.on_update(host, ordered)
             return ordered
+
     async def _measure(self, ip: str, port: int) -> float | None:
         key = (ip, port)
         hit = self._elapsed.get(key)
@@ -128,6 +139,7 @@ class DomainResolver:
             await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
         self._elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
         return elapsed
+
     async def test_speed(
         self,
         hosts: list[str] | None = None,
@@ -145,6 +157,7 @@ class DomainResolver:
         gate = asyncio.Semaphore(max(1, concurrency))
         if progress:
             progress(0, total)
+
         async def one(host: str) -> None:
             nonlocal done
             async with gate:
@@ -157,12 +170,15 @@ class DomainResolver:
                 if progress:
                     progress(done, total)
         await asyncio.gather(*(one(host) for host in targets), return_exceptions=True)
+
     def start_auto_refresh(self) -> None:
         if self._refresh_task is not None:
             return
+
         async def runner() -> None:
             await asyncio.sleep(5.0)
             while not self._closing:
+                started = time.monotonic()
                 hosts = self.endpoints.hosts() or list(config.CORE_DOMAINS)
                 for host in hosts:
                     if self._closing:
@@ -172,8 +188,10 @@ class DomainResolver:
                     except Exception:
                         pass
                 self.endpoints.save()
-                await asyncio.sleep(config.REFRESH_PAUSE)
+                elapsed = time.monotonic() - started
+                await asyncio.sleep(max(config.REFRESH_PAUSE, config.REFRESH_INTERVAL - elapsed))
         self._refresh_task = asyncio.create_task(runner())
+
     def shutdown(self) -> None:
         self._closing = True
         task = self._refresh_task

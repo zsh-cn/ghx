@@ -17,8 +17,12 @@ CA_DAYS = 3650
 LEAF_DAYS = 365
 LEAF_RENEW_AFTER = 300 * 86400
 FALLBACK_NAME = "ghx-local"
+
+
 class CertError(RuntimeError):
     pass
+
+
 def find_openssl() -> str | None:
     for base in (getattr(sys, "_MEIPASS", None), str(config.app_dir())):
         if not base:
@@ -42,6 +46,7 @@ def find_openssl() -> str | None:
         if exec_path.returncode == 0 and exec_path.stdout.strip():
             root = Path(exec_path.stdout.strip()).parent.parent
             candidates += [
+                root / "ucrt64" / "bin" / "openssl.exe",
                 root / "usr" / "bin" / "openssl.exe",
                 root / "mingw64" / "bin" / "openssl.exe",
             ]
@@ -53,14 +58,19 @@ def find_openssl() -> str | None:
         os.path.expandvars(r"%LOCALAPPDATA%\Programs\Git"),
     ):
         if base and "%" not in base:
+            candidates.append(Path(base) / "ucrt64" / "bin" / "openssl.exe")
             candidates.append(Path(base) / "usr" / "bin" / "openssl.exe")
             candidates.append(Path(base) / "mingw64" / "bin" / "openssl.exe")
     for path in candidates:
         if path.is_file():
             return str(path)
     return None
+
+
 def _no_window() -> int:
     return 0x08000000 if sys.platform == "win32" else 0
+
+
 def _openssl_env() -> dict[str, str]:
     env = os.environ.copy()
     base = Path(getattr(sys, "_MEIPASS", None) or config.app_dir())
@@ -69,6 +79,7 @@ def _openssl_env() -> dict[str, str]:
             env["OPENSSL_CONF"] = str(candidate)
             break
     return env
+
 
 def _run(args: list[str], *, timeout: float = 60.0) -> str:
     try:
@@ -90,19 +101,26 @@ def _run(args: list[str], *, timeout: float = 60.0) -> str:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise CertError(detail[-1] if detail else "openssl 执行失败")
     return proc.stdout
+
+
 def _safe_name(domain: str) -> str:
     name = domain.lower().strip(".")
     name = name.replace("*.", "wildcard.")
     return re.sub(r"[^a-z0-9._-]", "_", name) or FALLBACK_NAME
+
+
 class CertService:
+
     def __init__(self, domain_set: config.DomainSet | None = None) -> None:
         self.domain_set = domain_set or config.DomainSet()
         self.openssl = find_openssl()
         self._contexts: dict[str, ssl.SSLContext] = {}
         self._lock = threading.RLock()
+        self._gen_lock = threading.Lock()
         self._server_ctx: ssl.SSLContext | None = None
         self._client_ctx: ssl.SSLContext | None = None
         self._thumbprint = ""
+
     def ensure_ca(self) -> bool:
         config.CA_DIR.mkdir(parents=True, exist_ok=True)
         config.LEAF_DIR.mkdir(parents=True, exist_ok=True)
@@ -129,12 +147,16 @@ class CertService:
                 ]
             )
             return True
+
     def install_trust(self) -> bool:
         if not config.CA_CERT_FILE.is_file():
             return False
         certutil = shutil.which("certutil")
         if not certutil:
             return False
+        thumb = self.thumbprint()
+        if thumb and self._in_store(certutil, thumb):
+            return True
         ok = False
         for extra in (["-user", "Root"], ["Root"]):
             try:
@@ -152,6 +174,22 @@ class CertService:
             if proc.returncode == 0:
                 ok = True
         return ok
+
+    def _in_store(self, certutil: str, thumb: str) -> bool:
+        for extra in (["-user"], []):
+            try:
+                proc = subprocess.run(
+                    [certutil, *extra, "-verifystore", "Root", thumb],
+                    capture_output=True,
+                    timeout=20,
+                    creationflags=_no_window(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0:
+                return True
+        return False
+
     def thumbprint(self) -> str:
         if self._thumbprint:
             return self._thumbprint
@@ -159,6 +197,7 @@ class CertService:
             der = ssl.PEM_cert_to_DER_cert(config.CA_CERT_FILE.read_text("ascii"))
             self._thumbprint = hashlib.sha1(der).hexdigest().upper()
         return self._thumbprint
+
     def _ensure_leaf(self, name: str) -> tuple[Path, Path]:
         crt = config.LEAF_DIR / f"{_safe_name(name)}.crt"
         key = config.LEAF_DIR / f"{_safe_name(name)}.key"
@@ -215,6 +254,7 @@ class CertService:
                 with contextlib.suppress(OSError):
                     path.unlink()
         return crt, key
+
     def _pick_name(self, domain: str) -> str:
         if domain in config.HOSTS_DOMAINS or domain in config.WILDCARD_DOMAINS:
             return domain
@@ -224,6 +264,7 @@ class CertService:
             if wildcard in config.WILDCARD_DOMAINS:
                 return wildcard
         return FALLBACK_NAME
+
     def context_for(self, domain: str) -> ssl.SSLContext:
         domain = (domain or "").strip().lower().rstrip(".")
         name = self._pick_name(domain) if domain else FALLBACK_NAME
@@ -231,12 +272,40 @@ class CertService:
             cached = self._contexts.get(name)
             if cached is not None:
                 return cached
-        crt, key = self._ensure_leaf(name)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(str(crt), str(key))
+        with self._gen_lock:
+            with self._lock:
+                cached = self._contexts.get(name)
+                if cached is not None:
+                    return cached
+            crt, key = self._ensure_leaf(name)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(crt), str(key))
+            with contextlib.suppress(NotImplementedError):
+                ctx.set_alpn_protocols(["http/1.1"])
+            with self._lock:
+                self._contexts[name] = ctx
+            return ctx
+
+    def prepare(self, domain: str) -> None:
+        domain = (domain or "").strip().lower().rstrip(".")
+        if not domain or not self.domain_set.match(domain):
+            return
+        with contextlib.suppress(Exception):
+            self.context_for(domain)
+
+    def _cached_for(self, domain: str) -> ssl.SSLContext | None:
+        try:
+            name = self._pick_name(domain) if domain else FALLBACK_NAME
+        except Exception:
+            name = FALLBACK_NAME
         with self._lock:
-            self._contexts[name] = ctx
-        return ctx
+            return self._contexts.get(name)
+
+    def _schedule(self, domain: str) -> None:
+        threading.Thread(
+            target=self.prepare, args=(domain,), name="ghx-cert", daemon=True
+        ).start()
+
     def prewarm(self) -> None:
         names = list(
             dict.fromkeys((*config.HOSTS_DOMAINS, *config.WILDCARD_DOMAINS, FALLBACK_NAME))
@@ -250,12 +319,14 @@ class CertService:
             return
         with ThreadPoolExecutor(max_workers=6) as pool:
             list(pool.map(self._ensure_leaf, pending))
+
     def _fresh(self, name: str) -> bool:
         crt = config.LEAF_DIR / f"{_safe_name(name)}.crt"
         key = config.LEAF_DIR / f"{_safe_name(name)}.key"
         if not (crt.is_file() and key.is_file()):
             return False
         return time.time() - crt.stat().st_mtime < LEAF_RENEW_AFTER
+
     def server_context(self) -> ssl.SSLContext:
         if self._server_ctx is not None:
             return self._server_ctx
@@ -267,19 +338,23 @@ class CertService:
             key = config.LEAF_DIR / f"{_safe_name(FALLBACK_NAME)}.key"
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(str(crt), str(key))
+            with contextlib.suppress(NotImplementedError):
+                ctx.set_alpn_protocols(["http/1.1"])
+
             def on_sni(
                 sslobj: ssl.SSLObject, servername: str | None, _ctx: ssl.SSLContext
             ) -> None:
                 if not servername:
                     sslobj.context = fallback
                     return
-                try:
-                    sslobj.context = self.context_for(servername)
-                except Exception:
-                    sslobj.context = fallback
+                cached = self._cached_for(servername)
+                if cached is None:
+                    self._schedule(servername)
+                sslobj.context = cached or fallback
             ctx.set_servername_callback(on_sni)
             self._server_ctx = ctx
             return ctx
+
     def client_context(self) -> ssl.SSLContext:
         if self._client_ctx is not None:
             return self._client_ctx
@@ -287,8 +362,12 @@ class CertService:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_REQUIRED
         ctx.load_default_certs()
+        with contextlib.suppress(NotImplementedError):
+            ctx.set_alpn_protocols(["http/1.1"])
         self._client_ctx = ctx
         return ctx
+
+
 def cert_names(cert: dict | None) -> list[str]:
     if not cert:
         return []
@@ -301,9 +380,12 @@ def cert_names(cert: dict | None) -> list[str]:
             if key == "commonName":
                 names.append(str(value).lower())
     return names
+
+
 def name_matches(names: list[str], domain: str) -> bool:
     domain = domain.lower().rstrip(".")
     for name in names:
+        name = name.lower().rstrip(".")
         if name == domain:
             return True
         if name.startswith("*."):

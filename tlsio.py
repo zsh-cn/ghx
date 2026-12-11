@@ -4,8 +4,12 @@ import contextlib
 import ssl
 import config
 BUF_SIZE = config.BUF_SIZE
+
+
 class NotTlsError(Exception):
     pass
+
+
 def parse_client_hello(data: bytes) -> tuple[bool, str]:
     if len(data) < 5:
         return False, ""
@@ -22,8 +26,11 @@ def parse_client_hello(data: bytes) -> tuple[bool, str]:
         return True, _read_sni(body[4:])
     except (IndexError, ValueError):
         return True, ""
+
+
 def _read_sni(body: bytes) -> str:
     pos = 0
+
     def take(count: int) -> bytes:
         nonlocal pos
         if pos + count > len(body):
@@ -31,8 +38,10 @@ def _read_sni(body: bytes) -> str:
         chunk = body[pos:pos + count]
         pos += count
         return chunk
+
     def u8() -> int:
         return take(1)[0]
+
     def u16() -> int:
         return int.from_bytes(take(2), "big")
     take(2)
@@ -56,14 +65,21 @@ def _read_sni(body: bytes) -> str:
             while pos + 3 <= names_end:
                 name_type = u8()
                 name_len = u16()
-                name = take(name_len).decode("idna", "replace")
+                raw = take(name_len)
+                try:
+                    name = raw.decode("ascii")
+                except UnicodeDecodeError:
+                    name = raw.decode("utf-8", "replace")
                 if name_type == 0:
                     return name.strip().lower().rstrip(".")
             break
         pos += ext_len
     return ""
+
+
 class TlsStream:
     __slots__ = ("reader", "writer", "ctx", "_incoming", "_outgoing", "_obj", "_eof")
+
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -88,11 +104,13 @@ class TlsStream:
             server_hostname=server_hostname,
         )
         self._eof = False
+
     async def _flush(self) -> None:
         data = self._outgoing.read()
         if data:
             self.writer.write(data)
             await self.writer.drain()
+
     async def _feed(self, timeout: float | None) -> bool:
         if self._eof:
             return False
@@ -104,6 +122,7 @@ class TlsStream:
             return False
         self._incoming.write(chunk)
         return True
+
     async def handshake(self, timeout: float = config.TLS_HANDSHAKE_TIMEOUT) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -121,6 +140,7 @@ class TlsStream:
                     raise ConnectionError("对端在握手阶段断开")
             except ssl.SSLWantWriteError:
                 await self._flush()
+
     async def read(self, size: int = BUF_SIZE) -> bytes:
         while True:
             try:
@@ -141,6 +161,7 @@ class TlsStream:
                 await self._flush()
             except (ssl.SSLEOFError, ssl.SSLZeroReturnError, OSError):
                 return b""
+
     async def write(self, data: bytes) -> None:
         if not data:
             return
@@ -155,19 +176,25 @@ class TlsStream:
                 await self._flush()
                 await self._feed(None)
         raise ConnectionError("TLS 写不出去")
+
     async def drain(self) -> None:
         await self._flush()
+
     def peer_cert(self) -> dict:
         with contextlib.suppress(Exception):
             return self._obj.getpeercert() or {}
         return {}
+
     async def close(self) -> None:
         with contextlib.suppress(Exception):
             await self._flush()
         with contextlib.suppress(Exception):
             self.writer.close()
+
+
 class Conn:
     __slots__ = ("reader", "writer", "tls", "host", "port", "_buf", "_closed")
+
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -181,10 +208,12 @@ class Conn:
         self.port = 0
         self._buf = bytearray()
         self._closed = False
+
     @property
     def peer(self) -> str:
         info = self.writer.get_extra_info("peername")
         return f"{info[0]}:{info[1]}" if info else "?"
+
     async def _fill(self, timeout: float | None) -> bool:
         read = self.tls.read() if self.tls is not None else self.reader.read(BUF_SIZE)
         chunk = await (asyncio.wait_for(read, timeout) if timeout else read)
@@ -192,6 +221,7 @@ class Conn:
             return False
         self._buf += chunk
         return True
+
     async def read_until(
         self, sep: bytes, limit: int = config.MAX_HEADER, timeout: float | None = None
     ) -> bytes:
@@ -201,6 +231,8 @@ class Conn:
             index = self._buf.find(sep)
             if index >= 0:
                 end = index + len(sep)
+                if end > limit:
+                    raise ValueError("请求头过长")
                 data = bytes(self._buf[:end])
                 del self._buf[:end]
                 return data
@@ -215,6 +247,7 @@ class Conn:
                 if data:
                     return data
                 raise ConnectionResetError("连接已关闭")
+
     async def read_some(self, size: int = BUF_SIZE, timeout: float | None = None) -> bytes:
         if self._buf:
             data = bytes(self._buf[:size])
@@ -229,21 +262,33 @@ class Conn:
             if timeout
             else self.reader.read(size)
         )
+
     def feed(self, data: bytes) -> None:
         if data:
             self._buf[:0] = data
+
     async def write(self, data: bytes) -> None:
         if self.tls is not None:
             await self.tls.write(data)
         else:
             self.writer.write(data)
             await self.writer.drain()
+
     async def drain(self) -> None:
         if self.tls is not None:
             await self.tls.drain()
         else:
             with contextlib.suppress(Exception):
                 await self.writer.drain()
+
+    async def write_eof(self) -> None:
+        if self.tls is not None or self._closed:
+            return
+        with contextlib.suppress(Exception):
+            if self.writer.can_write_eof():
+                self.writer.write_eof()
+                await self.writer.drain()
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -253,6 +298,7 @@ class Conn:
         else:
             with contextlib.suppress(Exception):
                 self.writer.close()
+
     def abort(self) -> None:
         self._closed = True
         with contextlib.suppress(Exception):

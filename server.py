@@ -24,17 +24,34 @@ HOP_HEADERS = frozenset(
     )
 )
 MAX_HELLO = 16 * 1024
+
+
 class ProxyError(Exception):
+
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+class PortBusy(RuntimeError):
+
+    def __init__(self, port: int) -> None:
+        super().__init__(
+            f"端口 {port} 已被占用，浏览器只会连到这个端口，请先腾出它再启动"
+        )
+        self.port = port
+
+
 @dataclass
 class FlowStats:
     requests: int = 0
     bytes_up: int = 0
     bytes_down: int = 0
+
+
 class Request:
     __slots__ = ("method", "target", "version", "headers", "scheme", "host", "port", "path")
+
     def __init__(self) -> None:
         self.method = "GET"
         self.target = "/"
@@ -44,23 +61,28 @@ class Request:
         self.host = ""
         self.port = 0
         self.path = "/"
+
     def header(self, name: str) -> str:
         name = name.lower()
         for key, value in self.headers:
             if key.lower() == name:
                 return value
         return ""
+
     def has(self, name: str, needle: str) -> bool:
         return needle.lower() in self.header(name).lower()
+
     @property
     def keep_alive(self) -> bool:
         connection = self.header("connection").lower()
         if self.version.upper() == "HTTP/1.0":
             return "keep-alive" in connection
         return "close" not in connection
+
     @property
     def upgrade(self) -> bool:
         return bool(self.header("upgrade"))
+
     @property
     def body_framing(self) -> tuple[str, int]:
         if "chunked" in self.header("transfer-encoding").lower():
@@ -69,6 +91,7 @@ class Request:
         if length.isdigit():
             return "length", int(length)
         return "none", 0
+
     @classmethod
     def parse(cls, head: bytes, default_scheme: str = "https", default_port: int = 443) -> "Request":
         text = head.decode("latin-1")
@@ -86,6 +109,13 @@ class Request:
                 continue
             name, _, value = line.partition(":")
             request.headers.append((name.strip(), value.strip()))
+        lengths = {
+            value.strip()
+            for name, value in request.headers
+            if name.lower() == "content-length"
+        }
+        if len(lengths) > 1:
+            raise ProxyError(400, "Content-Length 冲突")
         target = request.target
         if target.lower().startswith(("http://", "https://")):
             parsed = urlsplit(target)
@@ -114,27 +144,46 @@ class Request:
             request.path = target
         request.host = request.host.strip("[]").rstrip(".")
         return request
+
     def build(self, keep_alive: bool) -> bytes:
+        upgrading = self.upgrade
+        chunked = self.body_framing[0] == "chunked"
         out = [f"{self.method} {self.path} {self.version}"]
         for name, value in self.headers:
-            if name.lower() in HOP_HEADERS:
+            lower = name.lower()
+            if lower == "connection":
+                continue
+            if lower == "upgrade":
+                if not upgrading:
+                    continue
+            elif lower in HOP_HEADERS:
+                continue
+            if chunked and lower == "content-length":
                 continue
             out.append(f"{name}: {value}")
-        out.append("Connection: keep-alive" if keep_alive else "Connection: close")
+        if upgrading:
+            out.append("Connection: Upgrade")
+        else:
+            out.append("Connection: keep-alive" if keep_alive else "Connection: close")
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
+
+
 class Response:
     __slots__ = ("status", "version", "headers", "reason")
+
     def __init__(self) -> None:
         self.status = 0
         self.version = "HTTP/1.1"
         self.headers: list[tuple[str, str]] = []
         self.reason = ""
+
     def header(self, name: str) -> str:
         name = name.lower()
         for key, value in self.headers:
             if key.lower() == name:
                 return value
         return ""
+
     @property
     def body_framing(self) -> str:
         if "chunked" in self.header("transfer-encoding").lower():
@@ -142,16 +191,19 @@ class Response:
         if self.header("content-length").isdigit():
             return "length"
         return "eof"
+
     @property
     def length(self) -> int:
         value = self.header("content-length")
         return int(value) if value.isdigit() else 0
+
     @property
     def keep_alive(self) -> bool:
         connection = self.header("connection").lower()
         if self.version.upper() == "HTTP/1.0":
             return "keep-alive" in connection
         return "close" not in connection
+
     @classmethod
     def parse(cls, head: bytes) -> "Response":
         text = head.decode("latin-1")
@@ -173,6 +225,7 @@ class Response:
             name, _, value = line.partition(":")
             response.headers.append((name.strip(), value.strip()))
         return response
+
     def build(self, keep_alive: bool) -> bytes:
         out = [f"{self.version} {self.status} {self.reason}".rstrip()]
         for name, value in self.headers:
@@ -181,11 +234,17 @@ class Response:
             out.append(f"{name}: {value}")
         out.append("Connection: keep-alive" if keep_alive else "Connection: close")
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
+
+
 def _error_response(status: int, message: str) -> bytes:
     body = f"ghx: {message}\n".encode("utf-8")
-    reason = {400: "Bad Request", 403: "Forbidden", 502: "Bad Gateway", 504: "Gateway Timeout"}.get(
-        status, "Error"
-    )
+    reason = {
+        400: "Bad Request",
+        403: "Forbidden",
+        502: "Bad Gateway",
+        504: "Gateway Timeout",
+        431: "Request Header Fields Too Large",
+    }.get(status, "Error")
     head = (
         f"HTTP/1.1 {status} {reason}\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n"
@@ -193,7 +252,10 @@ def _error_response(status: int, message: str) -> bytes:
         "Connection: close\r\n\r\n"
     ).encode("latin-1")
     return head + body
+
+
 class GhxServer:
+
     def __init__(
         self,
         resolver: DomainResolver,
@@ -209,44 +271,69 @@ class GhxServer:
         self.host = host
         self.stats = FlowStats()
         self._log = log or (lambda _msg: None)
-        self._servers: list[asyncio.AbstractServer] = []
+        self._servers: list[tuple[str, asyncio.AbstractServer]] = []
         self._conns: set[Conn] = set()
         self._closing = False
         self.ports: dict[str, int] = {}
-    async def start(self, *, strict: bool = True) -> dict[str, int]:
+        self.skipped: list[str] = []
+
+    async def start(self, *, strict: bool = True, proxy_only: bool = False) -> dict[str, int]:
         used: set[int] = set()
+        self.skipped = []
+        if proxy_only:
+            proxy_port = config.pick_port(config.PROXY_PORT_BASE, used)
+            self.ports = {"proxy": proxy_port}
+            await self._add("proxy", proxy_port, self._handle_proxy)
+            return dict(self.ports)
         https_port = config.pick_port(config.HTTPS_PORT_BASE, used)
         if strict and https_port != config.HTTPS_PORT_BASE:
-            raise RuntimeError(
-                f"端口 {config.HTTPS_PORT_BASE} 已被占用，"
-                "浏览器只会连到这个端口，请先腾出它再启动"
-            )
+            raise PortBusy(config.HTTPS_PORT_BASE)
         used.add(https_port)
-        http_port = config.pick_port(config.HTTP_PORT_BASE, used)
-        used.add(http_port)
-        git_port = config.pick_port(config.GIT_PORT_BASE, used)
-        used.add(git_port)
-        ssh_port = config.pick_port(config.SSH_PORT_BASE, used)
-        used.add(ssh_port)
         proxy_port = config.pick_port(config.PROXY_PORT_BASE, used)
         used.add(proxy_port)
-        self.ports = {
-            "https": https_port,
-            "http": http_port,
-            "git": git_port,
-            "ssh": ssh_port,
-            "proxy": proxy_port,
-        }
-        self._servers.append(await self._listen(https_port, self._handle_https))
-        self._servers.append(await self._listen(http_port, self._handle_http))
-        self._servers.append(await self._listen(proxy_port, self._handle_proxy))
-        self._servers.append(
-            await self._listen(git_port, self._handle_git)
-        )
-        self._servers.append(
-            await self._listen(ssh_port, self._handle_ssh)
-        )
+        self.ports = {"https": https_port}
+        await self._add("https", https_port, self._handle_https)
+        for role, port, handler in (
+            ("http", config.HTTP_PORT_BASE, self._handle_http),
+            ("git", config.GIT_PORT_BASE, self._handle_git),
+            ("ssh", config.SSH_PORT_BASE, self._handle_ssh),
+        ):
+            if port in used or not config.can_bind(port):
+                self.skipped.append(role)
+                self._log(f"{role} 端口 {port} 不可用，跳过：该协议不再经本工具")
+                continue
+            used.add(port)
+            self.ports[role] = port
+            await self._add(role, port, handler)
+        self.ports["proxy"] = proxy_port
+        await self._add("proxy", proxy_port, self._handle_proxy)
         return dict(self.ports)
+
+    async def drop_hosts_ports(self) -> None:
+        kept: list[tuple[str, asyncio.AbstractServer]] = []
+        dropped: list[asyncio.AbstractServer] = []
+        for role, server in self._servers:
+            if role == "proxy":
+                kept.append((role, server))
+            else:
+                dropped.append(server)
+        if not dropped:
+            return
+        self._servers = kept
+        released = [self.ports[role] for role in ("https", "http", "git", "ssh") if role in self.ports]
+        for port in ("https", "http", "git", "ssh"):
+            self.ports.pop(port, None)
+        for server in dropped:
+            with contextlib.suppress(Exception):
+                server.close()
+        for server in dropped:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(server.wait_closed(), timeout=3.0)
+        self._log(f"已释放端口 {released}，只保留正向代理")
+
+    async def _add(self, role: str, port: int, handler) -> None:
+        self._servers.append((role, await self._listen(port, handler)))
+
     async def _listen(self, port: int, handler) -> asyncio.AbstractServer:
         return await asyncio.start_server(
             handler,
@@ -256,28 +343,40 @@ class GhxServer:
             reuse_address=True,
             backlog=256,
         )
+
     async def stop(self) -> None:
         self._closing = True
-        for server in self._servers:
+        for _role, server in self._servers:
             with contextlib.suppress(Exception):
                 server.close()
         for conn in list(self._conns):
             conn.abort()
         self._conns.clear()
-        for server in self._servers:
+        for _role, server in self._servers:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.wait_closed(), timeout=3.0)
         self._servers.clear()
+
     def _track(self, conn: Conn) -> Conn:
         self._conns.add(conn)
         return conn
+
+    def _prepare_tls(self, sni: str) -> None:
+        self.certs.prepare(sni)
+        self.certs.server_context()
+
     async def _handle_https(self, reader, writer) -> None:
         conn: Conn | None = None
         try:
             buf = b""
             sni = ""
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + config.HEAD_TIMEOUT
             while True:
-                chunk = await asyncio.wait_for(reader.read(4096), config.HEAD_TIMEOUT)
+                left = deadline - loop.time()
+                if left <= 0:
+                    return
+                chunk = await asyncio.wait_for(reader.read(4096), left)
                 if not chunk:
                     return
                 buf += chunk
@@ -292,6 +391,7 @@ class GhxServer:
                     break
                 if len(buf) >= MAX_HELLO:
                     return
+            await asyncio.to_thread(self._prepare_tls, sni)
             tls = TlsStream(
                 reader, writer, self.certs.server_context(), server_side=True, initial=buf
             )
@@ -310,6 +410,7 @@ class GhxServer:
             else:
                 with contextlib.suppress(Exception):
                     writer.close()
+
     async def _handle_http(self, reader, writer) -> None:
         conn = self._track(Conn(reader, writer))
         try:
@@ -321,6 +422,7 @@ class GhxServer:
         finally:
             await conn.close()
             self._conns.discard(conn)
+
     async def _handle_proxy(self, reader, writer) -> None:
         conn = self._track(Conn(reader, writer))
         try:
@@ -342,6 +444,9 @@ class GhxServer:
             await self._reverse_http(
                 conn, default_scheme="http", default_port=80, first_head=head
             )
+        except ValueError:
+            with contextlib.suppress(Exception):
+                await conn.write(_error_response(431, "请求头过长"))
         except (asyncio.TimeoutError, ConnectionError, OSError):
             pass
         except Exception as exc:
@@ -349,10 +454,13 @@ class GhxServer:
         finally:
             await conn.close()
             self._conns.discard(conn)
+
     async def _handle_git(self, reader, writer) -> None:
         await self._raw_reverse(reader, writer, "github.com", 9418)
+
     async def _handle_ssh(self, reader, writer) -> None:
         await self._raw_reverse(reader, writer, "github.com", 22)
+
     async def _reverse_http(
         self,
         client: Conn,
@@ -367,9 +475,13 @@ class GhxServer:
         try:
             while not self._closing:
                 if not head:
-                    head = await client.read_until(
-                        HEAD_END, config.MAX_HEADER, config.CLIENT_IDLE_TIMEOUT
-                    )
+                    try:
+                        head = await client.read_until(
+                            HEAD_END, config.MAX_HEADER, config.CLIENT_IDLE_TIMEOUT
+                        )
+                    except ValueError:
+                        await client.write(_error_response(431, "请求头过长"))
+                        return
                 if not head.endswith(HEAD_END):
                     return
                 request = Request.parse(head, default_scheme, default_port)
@@ -422,8 +534,11 @@ class GhxServer:
             if upstream is not None:
                 await upstream.close()
                 self._conns.discard(upstream)
+
     async def _open_upstream(self, host: str, scheme: str, port: int) -> Conn:
         port = port or (443 if scheme == "https" else 80)
+        if not self.domain_set.match(host):
+            raise ProxyError(403, f"{host} 不在加速范围内")
         cfg = self.domain_set.config_or_default(host)
         errors: list[str] = []
         async for ip in self.resolver.resolve(host, port):
@@ -458,6 +573,7 @@ class GhxServer:
         detail = errors[-1] if errors else "没有可用地址"
         self.resolver.invalidate(host)
         raise ProxyError(502, f"无法连接 {host}（{detail}）")
+
     @staticmethod
     def _verify_peer(tls: TlsStream, host: str, cfg: config.DomainConfig) -> None:
         with contextlib.suppress(ValueError):
@@ -471,12 +587,14 @@ class GhxServer:
         if cfg.tls_ignore_name_mismatch:
             return
         raise ProxyError(502, f"{host} 的证书与域名不符")
+
     async def _relay_request_body(self, client: Conn, upstream: Conn, request: Request) -> None:
         kind, length = request.body_framing
         if kind == "chunked":
             await self._relay_chunked(client, upstream, upload=True)
         elif kind == "length" and length:
             await self._relay_exact(client, upstream, length, upload=True)
+
     async def _relay_response(
         self, client: Conn, upstream: Conn, request: Request
     ) -> tuple[Response | None, bool]:
@@ -508,6 +626,7 @@ class GhxServer:
             return response, keep_alive
         await self._relay_eof(upstream, client)
         return response, False
+
     async def _relay_exact(self, src: Conn, dst: Conn, size: int, *, upload: bool) -> None:
         left = size
         while left > 0:
@@ -517,6 +636,7 @@ class GhxServer:
             left -= len(chunk)
             self._count(len(chunk), upload)
             await dst.write(chunk)
+
     async def _relay_chunked(self, src: Conn, dst: Conn, *, upload: bool) -> None:
         while True:
             line = await src.read_until(CRLF, 4096, config.CLIENT_IDLE_TIMEOUT)
@@ -536,6 +656,7 @@ class GhxServer:
                     if trailer == CRLF:
                         return
             await self._relay_exact(src, dst, size + 2, upload=upload)
+
     async def _relay_eof(self, src: Conn, dst: Conn) -> None:
         while True:
             chunk = await src.read_some(config.BUF_SIZE, config.CLIENT_IDLE_TIMEOUT)
@@ -543,12 +664,17 @@ class GhxServer:
                 return
             self._count(len(chunk), False)
             await dst.write(chunk)
+
     def _count(self, size: int, upload: bool) -> None:
         if upload:
             self.stats.bytes_up += size
         else:
             self.stats.bytes_down += size
+
     async def _tunnel(self, client: Conn, host: str, port: int) -> None:
+        if not self.domain_set.match(host):
+            await client.write(_error_response(403, f"{host} 不在加速范围内"))
+            return
         upstream: Conn | None = None
         errors: list[str] = []
         async for ip in self.resolver.resolve(host, port):
@@ -573,6 +699,7 @@ class GhxServer:
         finally:
             await upstream.close()
             self._conns.discard(upstream)
+
     async def _raw_reverse(self, reader, writer, host: str, port: int) -> None:
         client = self._track(Conn(reader, writer))
         upstream: Conn | None = None
@@ -598,8 +725,11 @@ class GhxServer:
             if upstream is not None:
                 await upstream.close()
                 self._conns.discard(upstream)
+
     async def _pump(self, left: Conn, right: Conn) -> None:
+
         async def move(src: Conn, dst: Conn, upload: bool) -> None:
+            broken = False
             try:
                 while not self._closing:
                     chunk = await src.read_some(config.BUF_SIZE, config.CLIENT_IDLE_TIMEOUT)
@@ -608,15 +738,20 @@ class GhxServer:
                     self._count(len(chunk), upload)
                     await dst.write(chunk)
             except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                broken = True
                 self._log(f"隧道中断：{type(exc).__name__} {exc}")
             finally:
-                with contextlib.suppress(Exception):
-                    dst.abort()
+                if broken:
+                    with contextlib.suppress(Exception):
+                        dst.abort()
+                else:
+                    await dst.write_eof()
         await asyncio.gather(
             move(left, right, True),
             move(right, left, False),
             return_exceptions=True,
         )
+
     def pac_text(self) -> str:
         proxy = f"PROXY 127.0.0.1:{self.ports.get('proxy', config.PROXY_PORT_BASE)}"
         rules = [
@@ -633,6 +768,7 @@ class GhxServer:
                 "",
             ]
         )
+
     async def _serve_pac(self, conn: Conn) -> None:
         body = self.pac_text().encode("utf-8")
         head = (
@@ -643,14 +779,20 @@ class GhxServer:
             "Connection: close\r\n\r\n"
         ).encode("latin-1")
         await conn.write(head + body)
+
+
 def response_keep_alive(response: Response | None) -> bool:
     return bool(response is not None and response.keep_alive)
+
+
 def _is_pac_request(target: str) -> bool:
     path = target
     if "://" in target:
         with contextlib.suppress(ValueError):
             path = urlsplit(target).path
     return path.split("?")[0].rstrip("/").endswith("proxy.pac")
+
+
 def _split_authority(target: str, default_port: int) -> tuple[str, int]:
     target = target.strip()
     if not target:

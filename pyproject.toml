@@ -1,0 +1,14 @@
+# 仅用于开发期工具配置；ghx 运行时没有任何第三方依赖。
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["dist", "build", "cacert"]
+
+[tool.ruff.lint]
+# E3xx（空行）、E5xx（行长）、I（导入排序）不在 CI 里强制：
+# 这个项目的注释与中文文案有自己的排版节奏，强制重排只会制造噪音。
+# 保留的是「一定有问题」的那几组：导入错误、语句写法、语法错误、未使用/未定义。
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.format]
+quote-style = "double"
