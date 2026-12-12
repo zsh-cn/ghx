@@ -1,15 +1,12 @@
 from __future__ import annotations
-
 import asyncio
 import contextlib
 import socket
 import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-
 import config
 from dnsclient import DnsError, _skip_name
-
 INTERCEPT_ADDRESS = "127.0.0.1"
 INTERCEPT_TTL = 60
 FALLBACK_UPSTREAMS: tuple[str, ...] = ("223.5.5.5", "119.29.29.29")
@@ -18,17 +15,12 @@ UPSTREAM_TRIES = 2
 TYPE_A = 1
 TYPE_AAAA = 28
 PASSTHROUGH_NAMES = frozenset(("ssh.github.com",))
-
 _REASONS = {1: "Format Error", 2: "Server Failure", 3: "Name Error", 4: "Not Implemented"}
-
-
 @dataclass
 class _Question:
     name: str
     qtype: int
     end: int
-
-
 def _question(query: bytes) -> _Question:
     if len(query) < 12:
         raise DnsError("查询过短")
@@ -37,14 +29,10 @@ def _question(query: bytes) -> _Question:
         raise DnsError("查询截断")
     qtype, _qclass = struct.unpack(">HH", query[pos : pos + 4])
     return _Question(name.lower().rstrip("."), qtype, pos + 4)
-
-
 def _header(query: bytes, rcode: int, answers: int) -> bytes:
     tid, flags = struct.unpack(">HH", query[:4])
     out = 0x8000 | (flags & 0x0100) | 0x0080 | (rcode & 0x0F)
     return struct.pack(">HHHHHH", tid, out, 1, answers, 0, 0)
-
-
 def build_answer(query: bytes, address: str = INTERCEPT_ADDRESS) -> bytes:
     try:
         q = _question(query)
@@ -59,8 +47,6 @@ def build_answer(query: bytes, address: str = INTERCEPT_ADDRESS) -> bytes:
         + socket.inet_aton(address)
     )
     return _header(query, 0, 1) + question + record
-
-
 def build_error(query: bytes, rcode: int = 2) -> bytes:
     if len(query) < 4:
         return b""
@@ -72,22 +58,15 @@ def build_error(query: bytes, rcode: int = 2) -> bytes:
     except DnsError:
         return struct.pack(">HHHHHH", tid, 0x8080 | rcode, 0, 0, 0, 0)
     return _header(query, rcode, 0) + query[12 : q.end]
-
-
 class _UdpProtocol(asyncio.DatagramProtocol):
     def __init__(self, server: "DnsInterceptor") -> None:
         self.server = server
         self.transport: asyncio.DatagramTransport | None = None
-
     def connection_made(self, transport) -> None:
         self.transport = transport
-
     def datagram_received(self, data: bytes, addr) -> None:
         asyncio.create_task(self.server._serve_udp(data, addr, self.transport))
-
-
 class DnsInterceptor:
-
     def __init__(
         self,
         domains: config.DomainSet,
@@ -112,7 +91,6 @@ class DnsInterceptor:
         self._transport6: asyncio.DatagramTransport | None = None
         self._tcp6: asyncio.AbstractServer | None = None
         self._closing = False
-
     @staticmethod
     def _clean_upstreams(upstreams: Sequence[str]) -> tuple[str, ...]:
         seen: set[str] = set()
@@ -132,7 +110,6 @@ class DnsInterceptor:
                 seen.add(item)
                 result.append(item)
         return tuple(result)
-
     async def start(self) -> bool:
         loop = asyncio.get_running_loop()
         try:
@@ -170,7 +147,6 @@ class DnsInterceptor:
             self._tcp6 = None
             self.log(f"IPv6 回环的 TCP 监听不可用（IPv4 接管不受影响）：{exc}", level="Debug")
         return True
-
     async def stop(self) -> None:
         self._closing = True
         if self._transport is not None:
@@ -192,7 +168,6 @@ class DnsInterceptor:
                 item.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(item.wait_closed(), timeout=2.0)
-
     async def _serve_udp(self, data: bytes, addr, transport) -> None:
         if transport is None:
             return
@@ -200,7 +175,6 @@ class DnsInterceptor:
         if response:
             with contextlib.suppress(Exception):
                 transport.sendto(response, addr)
-
     async def _answer(self, query: bytes) -> bytes:
         self.queries += 1
         try:
@@ -215,7 +189,6 @@ class DnsInterceptor:
         if response is None:
             return build_error(query, 2)
         return response
-
     async def _forward(self, query: bytes) -> bytes | None:
         total = len(self.upstreams)
         if not total:
@@ -231,7 +204,6 @@ class DnsInterceptor:
             except (OSError, asyncio.TimeoutError, DnsError):
                 continue
         return None
-
     async def _forward_one(self, upstream: str, query: bytes) -> bytes:
         loop = asyncio.get_running_loop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -250,7 +222,6 @@ class DnsInterceptor:
                     return data
         finally:
             sock.close()
-
     async def _handle_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             while not self._closing:

@@ -21,16 +21,10 @@ VALUE_AUTOCONFIG = "AutoConfigURL"
 STATE_FILE = config.HOME_DIR / "state.json"
 _INTERNET_OPTION_REFRESH = 37
 _INTERNET_OPTION_SETTINGS_CHANGED = 39
-
-
 class HostsError(RuntimeError):
     pass
-
-
 def supported() -> bool:
     return sys.platform == "win32"
-
-
 def _read_hosts() -> tuple[str, str]:
     raw = HOSTS_PATH.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -41,8 +35,6 @@ def _read_hosts() -> tuple[str, str]:
         except UnicodeDecodeError:
             continue
     return raw.decode("latin-1"), "latin-1"
-
-
 def _write_hosts(text: str, encoding: str) -> None:
     try:
         HOSTS_PATH.write_text(text, encoding=encoding, newline="")
@@ -50,12 +42,8 @@ def _write_hosts(text: str, encoding: str) -> None:
         raise HostsError("没有写入 hosts 的权限，请以管理员身份运行") from exc
     except OSError as exc:
         raise HostsError(f"写入 hosts 失败：{exc}") from exc
-
-
 def _newline_of(text: str) -> str:
     return CRLF if CRLF in text else "\n"
-
-
 def can_write_hosts() -> bool:
     if not supported() or not HOSTS_PATH.is_file():
         return False
@@ -64,8 +52,6 @@ def can_write_hosts() -> bool:
             return True
     except OSError:
         return False
-
-
 def _strip_block(lines: list[str]) -> tuple[list[str], bool]:
     out: list[str] = []
     inside = False
@@ -81,8 +67,6 @@ def _strip_block(lines: list[str]) -> tuple[list[str], bool]:
         if not inside:
             out.append(line)
     return out, found
-
-
 def _is_conflicting(line: str, domain_set: config.DomainSet) -> bool:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
@@ -92,8 +76,6 @@ def _is_conflicting(line: str, domain_set: config.DomainSet) -> bool:
     if len(items) < 2:
         return False
     return domain_set.match(items[1].strip("."))
-
-
 def apply_hosts(domains: tuple[str, ...], domain_set: config.DomainSet) -> bool:
     if not supported():
         return False
@@ -115,8 +97,6 @@ def apply_hosts(domains: tuple[str, ...], domain_set: config.DomainSet) -> bool:
     _write_hosts(newline.join(lines), encoding)
     flush_dns()
     return True
-
-
 def restore_hosts() -> bool:
     if not supported() or not HOSTS_PATH.is_file():
         return False
@@ -142,8 +122,6 @@ def restore_hosts() -> bool:
         return False
     flush_dns()
     return True
-
-
 def flush_dns() -> None:
     if not supported():
         return
@@ -160,8 +138,6 @@ def flush_dns() -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
-
-
 def notify_change() -> None:
     if not supported():
         return
@@ -169,8 +145,6 @@ def notify_change() -> None:
         wininet = ctypes.windll.Wininet
         wininet.InternetSetOptionW(0, _INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
         wininet.InternetSetOptionW(0, _INTERNET_OPTION_REFRESH, 0, 0)
-
-
 def _read_proxy_values() -> dict[str, object] | None:
     if not supported():
         return None
@@ -186,12 +160,8 @@ def _read_proxy_values() -> dict[str, object] | None:
             return snapshot
     except OSError:
         return None
-
-
 def proxy_snapshot() -> dict | None:
     return _read_proxy_values()
-
-
 def proxy_override_get() -> str | None:
     if not supported():
         return None
@@ -204,8 +174,6 @@ def proxy_override_get() -> str | None:
                 return ""
     except OSError:
         return None
-
-
 def proxy_override_add(patterns: list[str]) -> bool:
     if not supported():
         return False
@@ -229,8 +197,6 @@ def proxy_override_add(patterns: list[str]) -> bool:
         return True
     except OSError:
         return False
-
-
 def proxy_override_set(value: str) -> None:
     if not supported():
         return
@@ -241,8 +207,6 @@ def proxy_override_set(value: str) -> None:
         ) as key:
             winreg.SetValueEx(key, VALUE_OVERRIDE, 0, winreg.REG_SZ, value)
         notify_change()
-
-
 def enable_pac(pac_url: str) -> bool:
     if not supported():
         return False
@@ -259,8 +223,6 @@ def enable_pac(pac_url: str) -> bool:
         return True
     except OSError:
         return False
-
-
 def restore_auto_config(snapshot: dict) -> None:
     if not supported() or not snapshot:
         return
@@ -281,8 +243,6 @@ def restore_auto_config(snapshot: dict) -> None:
                 else:
                     winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
         notify_change()
-
-
 def enable_system_proxy(port: int) -> bool:
     if not supported():
         return False
@@ -300,9 +260,6 @@ def enable_system_proxy(port: int) -> bool:
         return True
     except OSError:
         return False
-
-
-
 def _run_powershell(script: str, timeout: float = 25.0) -> tuple[bool, str]:
     if not supported():
         return False, ""
@@ -327,11 +284,7 @@ def _run_powershell(script: str, timeout: float = 25.0) -> tuple[bool, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
     return proc.returncode == 0, (proc.stdout or "").strip()
-
-
 IPV6_BACKUP_DNS = "2400:3200::1"
-
-
 def dns_snapshot() -> list[dict] | None:
     script = (
         "$ErrorActionPreference='Stop';"
@@ -374,8 +327,6 @@ def dns_snapshot() -> list[dict] | None:
             }
         )
     return snapshot
-
-
 def _set_dns_script(snapshot: list[dict], servers: tuple[str, ...] | None) -> str:
     lines = ["$ErrorActionPreference='Stop'"]
     for item in snapshot:
@@ -401,8 +352,6 @@ def _set_dns_script(snapshot: list[dict], servers: tuple[str, ...] | None) -> st
                 f"-ServerAddresses @({joined})"
             )
     return ";".join(lines)
-
-
 def dns_apply(snapshot: list[dict], server: str = "127.0.0.1", backup: str = "223.5.5.5") -> bool:
     if not supported() or not snapshot:
         return False
@@ -412,8 +361,6 @@ def dns_apply(snapshot: list[dict], server: str = "127.0.0.1", backup: str = "22
     if ok:
         flush_dns()
     return ok
-
-
 def dns_restore(snapshot: list[dict]) -> bool:
     if not supported() or not snapshot:
         return False
@@ -421,8 +368,6 @@ def dns_restore(snapshot: list[dict]) -> bool:
     if ok:
         flush_dns()
     return ok
-
-
 def _git_run(args: list[str]) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
@@ -438,64 +383,44 @@ def _git_run(args: list[str]) -> tuple[bool, str]:
         return False, ""
     output = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0, output.strip()
-
-
 def git_available() -> bool:
     ok, _ = _git_run(["--version"])
     return ok
-
-
 def git_sslverify() -> str | None:
     ok, out = _git_run(["config", "--global", "--get", "http.sslverify"])
     return out if ok and out else None
-
-
 def set_git_sslverify(value: str | None) -> None:
     if value is None:
         _git_run(["config", "--global", "--unset-all", "http.sslverify"])
     else:
         _git_run(["config", "--global", "http.sslverify", value])
-
-
 GIT_PROXY_KEYS = (
     "http.https://github.com/.proxy",
     "https.https://github.com/.proxy",
     "http.https://codeload.github.com/.proxy",
     "https.https://codeload.github.com/.proxy",
 )
-
-
 def git_proxy_snapshot() -> dict[str, str | None]:
     snap: dict[str, str | None] = {}
     for key in GIT_PROXY_KEYS:
         ok, out = _git_run(["config", "--global", "--get", key])
         snap[key] = out if ok and out else None
     return snap
-
-
 def git_proxy_apply(port: int) -> None:
     value = f"http://127.0.0.1:{port}"
     for key in GIT_PROXY_KEYS:
         _git_run(["config", "--global", key, value])
-
-
 def git_proxy_restore(snap: dict[str, str | None]) -> None:
     for key, value in snap.items():
         if value is None:
             _git_run(["config", "--global", "--unset-all", key])
         else:
             _git_run(["config", "--global", key, value])
-
-
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "GHX"
 AUTOSTART_TASK_NAME = "GHX"
-
-
 def autostart_supported() -> bool:
     return supported()
-
-
 def _autostart_command() -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
@@ -507,8 +432,6 @@ def _autostart_command() -> str:
     if not script.is_file():
         script = Path(__file__).with_name("main.py").resolve()
     return f'"{interpreter}" "{script}"'
-
-
 def is_elevated() -> bool:
     if not supported():
         return False
@@ -516,8 +439,6 @@ def is_elevated() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
-
-
 def _run_schtasks(args: list[str]) -> bool:
     if not supported():
         return False
@@ -531,12 +452,8 @@ def _run_schtasks(args: list[str]) -> bool:
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-
-
 def autostart_task_exists() -> bool:
     return _run_schtasks(["/Query", "/TN", AUTOSTART_TASK_NAME])
-
-
 def _run_key_set(enabled: bool) -> bool:
     try:
         import winreg
@@ -553,8 +470,6 @@ def _run_key_set(enabled: bool) -> bool:
         return True
     except OSError:
         return False
-
-
 def autostart_enabled() -> bool:
     if not supported():
         return False
@@ -567,8 +482,6 @@ def autostart_enabled() -> bool:
         return bool(str(value).strip())
     except (OSError, ValueError):
         return False
-
-
 def set_autostart(enabled: bool) -> bool:
     if not supported():
         return False
@@ -585,24 +498,16 @@ def set_autostart(enabled: bool) -> bool:
         _run_key_set(False)
         return True
     return _run_key_set(True)
-
-
 def save_state(payload: dict) -> None:
     data = dict(payload)
     data["pid"] = os.getpid()
     data["at"] = time.time()
     _write_json(STATE_FILE, data)
-
-
 def load_state() -> dict | None:
     return _read_backup(STATE_FILE)
-
-
 def clear_state() -> None:
     with contextlib.suppress(OSError):
         STATE_FILE.unlink()
-
-
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -620,8 +525,6 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-
-
 def _write_json(path: Path, payload: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -631,8 +534,6 @@ def _write_json(path: Path, payload: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
-
-
 def _read_backup(path: Path) -> dict | None:
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -640,12 +541,8 @@ def _read_backup(path: Path) -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     return data if isinstance(data, dict) else None
-
-
 _ERROR_ALREADY_EXISTS = 183
 _INSTANCE_HANDLE = None
-
-
 def acquire_single_instance(name: str = r"Local\ghx-single") -> bool:
     global _INSTANCE_HANDLE
     if not supported():

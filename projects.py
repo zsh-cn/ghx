@@ -1,18 +1,12 @@
-
 from __future__ import annotations
-
 import contextlib
 import ipaddress
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-
 import config
-
 PROJECTS_VERSION = 1
-
-
 def _as_list(value: object) -> list[str]:
     if isinstance(value, str):
         items = value.replace(";", "\n").replace(",", "\n").splitlines()
@@ -28,8 +22,6 @@ def _as_list(value: object) -> list[str]:
             seen.add(name)
             result.append(name)
     return result
-
-
 def _as_bool(value: object, fallback: bool = False) -> bool:
     if isinstance(value, bool):
         return value
@@ -42,8 +34,6 @@ def _as_bool(value: object, fallback: bool = False) -> bool:
     if isinstance(value, (int, float)):
         return bool(value)
     return fallback
-
-
 def _as_sni(value: object) -> str | bool:
     if isinstance(value, bool):
         return value
@@ -57,25 +47,18 @@ def _as_sni(value: object) -> str | bool:
     if text.lower() in ("true", "on", "yes", "1"):
         return "@domain"
     return text
-
-
 def _as_int(value: object, fallback: int) -> int:
     try:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return fallback
-
-
 def _as_float(value: object, fallback: float) -> float:
     try:
         return float(str(value).strip())
     except (TypeError, ValueError):
         return fallback
-
-
 @dataclass
 class ProjectItem:
-
     name: str
     match: list[str] = field(default_factory=list)
     listen: list[str] = field(default_factory=list)
@@ -90,11 +73,9 @@ class ProjectItem:
     content: str = ""
     enabled: bool = True
     order: int = 0
-
     def hosts_domains(self) -> list[str]:
         names = self.listen or [name for name in self.match if "*" not in name]
         return [name for name in names if "*" not in name]
-
     def as_config(self) -> config.DomainConfig:
         sni = _as_sni(self.sni)
         address = ""
@@ -111,7 +92,6 @@ class ProjectItem:
             content_type=str(self.content_type or ""),
             content_value=str(self.content or ""),
         )
-
     def to_payload(self) -> dict:
         payload: dict = {
             "name": self.name,
@@ -140,7 +120,6 @@ class ProjectItem:
         if self.content:
             payload["content"] = self.content
         return payload
-
     @classmethod
     def from_payload(cls, payload: object, *, order: int = 0) -> "ProjectItem" | None:
         if isinstance(payload, str):
@@ -176,25 +155,19 @@ class ProjectItem:
             enabled=_as_bool(payload.get("enabled", True), True),
             order=_as_int(payload.get("order"), order),
         )
-
-
 @dataclass
 class ProjectGroup:
     name: str
     order: int = 0
     items: list[ProjectItem] = field(default_factory=list)
-
     def enabled_items(self) -> list[ProjectItem]:
         return [item for item in self.items if item.enabled]
-
     def to_payload(self) -> dict:
         return {
             "name": self.name,
             "order": int(self.order),
             "items": [item.to_payload() for item in self.items],
         }
-
-
 _DEFAULT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "网页与 API",
@@ -264,10 +237,7 @@ _DEFAULT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
 )
-
 _WILDCARD_GROUP = "通配域名（仅 DNS 拦截 / 代理模式生效）"
-
-
 def _builtin_config(host: str) -> config.DomainConfig:
     for pattern, cfg in sorted(
         config.DOMAIN_CONFIGS.items(),
@@ -276,8 +246,6 @@ def _builtin_config(host: str) -> config.DomainConfig:
         if config.DomainPattern(pattern).match(host):
             return cfg
     return config.DEFAULT_DOMAIN_CONFIG
-
-
 def _item_from_builtin(host: str, order: int) -> ProjectItem:
     cfg = _builtin_config(host)
     sni: str | bool = (
@@ -291,8 +259,6 @@ def _item_from_builtin(host: str, order: int) -> ProjectItem:
         ignore_cert=cfg.tls_ignore_name_mismatch,
         order=order,
     )
-
-
 def default_groups() -> list[ProjectGroup]:
     known: set[str] = set()
     groups: list[ProjectGroup] = []
@@ -306,7 +272,6 @@ def default_groups() -> list[ProjectGroup]:
             items.append(_item_from_builtin(host, order))
             order += 1
         groups.append(ProjectGroup(name=name, order=index, items=items))
-
     leftover = [host for host in config.HOSTS_DOMAINS if host not in known]
     if leftover:
         items = []
@@ -315,7 +280,6 @@ def default_groups() -> list[ProjectGroup]:
             items.append(_item_from_builtin(host, order))
             order += 1
         groups.append(ProjectGroup(name="其它", order=len(groups), items=items))
-
     wildcards: list[ProjectItem] = []
     for index, pattern in enumerate(config.WILDCARD_DOMAINS):
         cfg = config.DOMAIN_CONFIGS.get(pattern, config.DEFAULT_DOMAIN_CONFIG)
@@ -334,10 +298,7 @@ def default_groups() -> list[ProjectGroup]:
             ProjectGroup(name=_WILDCARD_GROUP, order=len(groups), items=wildcards)
         )
     return groups
-
-
 class Projects:
-
     def __init__(self, path: Path | None = None, *, autosave: bool = True) -> None:
         self.path = Path(path) if path is not None else config.PROJECTS_FILE
         self.groups: list[ProjectGroup] = []
@@ -348,7 +309,6 @@ class Projects:
             self._dirty = True
             if self._autosave:
                 self.save(force=True)
-
     def load(self) -> bool:
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
@@ -387,7 +347,6 @@ class Projects:
         self.groups = groups
         self._dirty = False
         return True
-
     def save(self, *, force: bool = False) -> bool:
         if not (self._dirty or force):
             return True
@@ -405,8 +364,6 @@ class Projects:
             return False
         self._dirty = False
         return True
-
-
     def items(self, *, only_enabled: bool = False) -> list[ProjectItem]:
         result: list[ProjectItem] = []
         for group in self.groups:
@@ -415,21 +372,18 @@ class Projects:
                     continue
                 result.append(item)
         return result
-
     def hosts(self) -> list[str]:
         seen: dict[str, None] = {}
         for item in self.items(only_enabled=True):
             for host in item.hosts_domains():
                 seen.setdefault(host, None)
         return list(seen)
-
     def patterns(self) -> list[str]:
         seen: dict[str, None] = {}
         for item in self.items(only_enabled=True):
             for pattern in item.match:
                 seen.setdefault(pattern, None)
         return list(seen)
-
     def ports(self) -> list[int]:
         standard = {
             config.HTTPS_PORT_BASE,
@@ -442,7 +396,6 @@ class Projects:
             if item.port and 0 < item.port < 65536 and item.port not in standard:
                 ports.setdefault(int(item.port), None)
         return list(ports)
-
     def port_map(self) -> dict[str, int]:
         result: dict[str, int] = {}
         for item in self.items(only_enabled=True):
@@ -451,7 +404,6 @@ class Projects:
             for pattern in item.match:
                 result.setdefault(pattern, int(item.port))
         return result
-
     def domain_set(self) -> config.DomainSet:
         source: dict[str, config.DomainConfig] = {}
         for item in self.items(only_enabled=True):
@@ -461,13 +413,11 @@ class Projects:
         with contextlib.suppress(Exception):
             source.update(config.domain_overrides())
         return config.DomainSet(source)
-
     def find(self, name: str) -> ProjectItem | None:
         for item in self.items():
             if item.name == name:
                 return item
         return None
-
     def set_enabled(self, name: str, enabled: bool) -> bool:
         item = self.find(name)
         if item is None or item.enabled == bool(enabled):
@@ -476,7 +426,6 @@ class Projects:
         self._dirty = True
         self.save()
         return True
-
     def set_all_enabled(self, enabled: bool) -> None:
         changed = False
         for item in self.items():
@@ -486,7 +435,6 @@ class Projects:
         if changed:
             self._dirty = True
             self.save()
-
     def stats(self) -> dict[str, int]:
         items = self.items()
         enabled = [item for item in items if item.enabled]

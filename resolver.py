@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import asyncio
 import contextlib
 import ipaddress
@@ -8,30 +7,23 @@ import ssl
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-
 import certs as certmod
 import config
 from dnsclient import DnsClient
 from store import Endpoints
 from tlsio import TlsStream
-
 COLD_TIMEOUT = 12.0
 HYSTERESIS = 1.3
 FAILURE_PENALTY = 120.0
 TCP_TO_TLS_FACTOR = 2.0
 TCP_TO_TLS_EXTRA = 40.0
-
-
 @dataclass
 class _IpHealth:
     fails: int = 0
     cooldown: float = 0.0
     latency: float = 0.0
     ok: int = 0
-
-
 class DomainResolver:
-
     def __init__(
         self,
         endpoints: Endpoints | None = None,
@@ -63,10 +55,8 @@ class DomainResolver:
         self._locks: dict[str, asyncio.Lock] = {}
         self._closing = False
         self._refresh_task: asyncio.Task | None = None
-
     def addresses(self, host: str) -> list[str]:
         return list(self._addresses.get((host or "").lower().rstrip("."), ()))
-
     def best_ips(self, host: str, count: int = 2) -> list[str]:
         host = (host or "").strip().lower().rstrip(".")
         order = self._addresses.get(host) or []
@@ -80,7 +70,6 @@ class DomainResolver:
             if len(picked) >= max(1, count):
                 break
         return picked
-
     def invalidate(self, host: str) -> None:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -90,7 +79,6 @@ class DomainResolver:
         for key in [k for k in self._domain_address if k[0] == host]:
             self._domain_address.pop(key, None)
         self.dns.invalidate(host)
-
     def port_for(self, host: str, default: int = 443) -> int:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -102,7 +90,6 @@ class DomainResolver:
             if pattern.match(host):
                 return port
         return default
-
     async def ipv6_enabled(self) -> bool:
         mode = str(config.IPV6 or "auto").strip().lower()
         if mode in ("off", "false", "no", "0", "disable", "禁用"):
@@ -124,7 +111,6 @@ class DomainResolver:
         if not self._ipv6_ok:
             self.log("网络没有可用的 IPv6，只用 IPv4 候选", level="Debug")
         return self._ipv6_ok
-
     async def _resolve_candidates(self, host: str) -> list[str]:
         resolved: list[str] = []
         try:
@@ -146,7 +132,6 @@ class DomainResolver:
                 seen.add(ip)
                 resolved.append(ip)
         return resolved
-
     async def resolve(self, host: str, port: int = 443) -> AsyncIterator[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -169,16 +154,24 @@ class DomainResolver:
                 )
             except Exception:
                 addresses = self._addresses.get(host, [])
-        for ip in addresses[: config.MAX_CANDIDATES]:
+        now = time.monotonic()
+        candidates = addresses[: config.MAX_CANDIDATES]
+        usable = [
+            ip
+            for ip in candidates
+            if (health := self._health.get((host, ip))) is None
+            or health.cooldown <= now
+        ]
+        if usable:
+            candidates = usable
+        for ip in candidates:
             yield ip
-
     def _health_of(self, host: str, ip: str) -> _IpHealth:
         key = (host, ip)
         health = self._health.get(key)
         if health is None:
             health = self._health[key] = _IpHealth()
         return health
-
     def note_success(self, host: str, ip: str, latency: float | None = None) -> None:
         host = (host or "").strip().lower().rstrip(".")
         ip = (ip or "").strip()
@@ -193,7 +186,6 @@ class DomainResolver:
                 latency if health.latency <= 0 else health.latency * 0.6 + latency * 0.4
             )
         self._best[host] = ip
-
     def note_failure(
         self,
         host: str,
@@ -230,23 +222,19 @@ class DomainResolver:
                 + (f"（{reason}）" if reason else ""),
                 level="Warn",
             )
-
     async def check(self, host: str) -> bool:
         try:
             addresses = await self.dns.resolve(host)
         except Exception:
             return False
         return bool(addresses)
-
     def _candidate_order(self, host: str, resolved: list[str]) -> list[str]:
         ordered: list[str] = []
         seen: set[str] = set()
-
         def add(ip: str) -> None:
             if ip and ip not in seen:
                 seen.add(ip)
                 ordered.append(ip)
-
         with contextlib.suppress(Exception):
             add(self.domain_set.config_or_default(host).ip)
         for ip in config.domain_hints().get(host, ()):
@@ -258,7 +246,6 @@ class DomainResolver:
         for ip in config.BUILTIN_HINTS.get(host, ()):
             add(ip)
         return ordered
-
     async def refresh(self, host: str, port: int = 443, *, force: bool = False) -> list[str]:
         host = (host or "").strip().lower().rstrip(".")
         if not host:
@@ -280,7 +267,6 @@ class DomainResolver:
             limit = max(2, int(config.MAX_MEASURE_CANDIDATES))
             measured_ips = ordered[:limit]
             gate = asyncio.Semaphore(max(1, config.MEASURE_CONCURRENCY))
-
             async def measure(
                 ip: str, timeout: float | None = None, cache_fail: bool = True
             ) -> float | None:
@@ -288,7 +274,6 @@ class DomainResolver:
                     return await self._measure(
                         host, ip, port, timeout=timeout, cache_fail=cache_fail
                     )
-
             quick = max(1.0, min(float(config.SPEED_CONNECT_TIMEOUT), 1.5))
             measured = await asyncio.gather(
                 *(measure(ip, quick, False) for ip in measured_ips)
@@ -304,7 +289,6 @@ class DomainResolver:
                     for ip, value in zip(missing, retried):
                         latency[ip] = value
             tls_latency: dict[str, float | None] = {}
-
             probe_ips = self._probe_targets(host, measured_ips, latency, port)
             if probe_ips:
                 probed = await asyncio.gather(
@@ -316,7 +300,6 @@ class DomainResolver:
                         self.note_failure(host, ip, "TLS 握手失败", quiet=True)
                     else:
                         self._health_of(host, ip).latency = elapsed
-
             def estimate(ip: str) -> float | None:
                 value = tls_latency.get(ip)
                 if value is not None:
@@ -325,7 +308,6 @@ class DomainResolver:
                 if base is None:
                     return None
                 return base * TCP_TO_TLS_FACTOR + TCP_TO_TLS_EXTRA
-
             def weight(ip: str) -> tuple[int, float]:
                 health = self._health.get((host, ip))
                 if health is not None and health.cooldown > now:
@@ -337,7 +319,6 @@ class DomainResolver:
                     return (1, float("inf"))
                 penalty = FAILURE_PENALTY * (health.fails if health else 0)
                 return (0, value + penalty)
-
             index = {ip: position for position, ip in enumerate(ordered)}
             ordered = sorted(ordered, key=lambda ip: (weight(ip), index[ip]))
             previous = self._best.get(host)
@@ -374,7 +355,6 @@ class DomainResolver:
                 for key in [k for k, exp in self._domain_address.items() if exp < now]:
                     self._domain_address.pop(key, None)
             return ordered
-
     def _probe_targets(
         self,
         host: str,
@@ -398,7 +378,6 @@ class DomainResolver:
             if len(targets) >= limit:
                 break
         return targets
-
     async def _probe_tls(self, host: str, ip: str, port: int) -> float | None:
         ctx = self._tls_ctx
         if ctx is None:
@@ -438,7 +417,6 @@ class DomainResolver:
         elapsed = (time.perf_counter() - started) * 1000.0
         self._tls_elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
         return elapsed
-
     async def _measure(
         self,
         host: str,
@@ -476,7 +454,6 @@ class DomainResolver:
             await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
         self._elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
         return elapsed
-
     async def test_speed(
         self,
         hosts: list[str] | None = None,
@@ -494,7 +471,6 @@ class DomainResolver:
         gate = asyncio.Semaphore(max(1, concurrency))
         if progress:
             progress(0, total)
-
         async def one(host: str) -> None:
             nonlocal done
             async with gate:
@@ -507,7 +483,6 @@ class DomainResolver:
                 if progress:
                     progress(done, total)
         await asyncio.gather(*(one(host) for host in targets), return_exceptions=True)
-
     def snapshot(self, hosts: list[str] | None = None) -> list[dict]:
         names = list(hosts) if hosts else (self.endpoints.hosts() or list(config.CORE_DOMAINS))
         now = time.monotonic()
@@ -541,11 +516,9 @@ class DomainResolver:
             )
         rows.sort(key=lambda row: row["host"])
         return rows
-
     def start_auto_refresh(self) -> None:
         if self._refresh_task is not None:
             return
-
         async def runner() -> None:
             await asyncio.sleep(5.0)
             while not self._closing:
@@ -563,7 +536,6 @@ class DomainResolver:
                 interval = max(config.REFRESH_PAUSE, config.REFRESH_INTERVAL - elapsed)
                 await asyncio.sleep(interval + random.uniform(0.0, 1.5))
         self._refresh_task = asyncio.create_task(runner())
-
     def shutdown(self) -> None:
         self._closing = True
         task = self._refresh_task

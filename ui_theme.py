@@ -1,11 +1,8 @@
-
 import contextlib
 import ctypes
 import sys
-
 PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 NATIVE_THEMES = ("vista", "xpnative")
-
 LIGHT_THEME: dict = {
     "bg": "#f4f5f7",
     "card": "#ffffff",
@@ -99,8 +96,6 @@ MODE_TEXT = {
     "proxy": "仅代理模式",
 }
 LOCKED_STATES = ("starting", "stopping")
-
-
 def detect_dark() -> bool:
     if sys.platform != "win32":
         return False
@@ -110,28 +105,18 @@ def detect_dark() -> bool:
             return int(winreg.QueryValueEx(key, "AppsUseLightTheme")[0] or 1) == 0
     except (OSError, ValueError):
         return False
-
-
 def theme_of(dark: bool) -> dict:
     return DARK_THEME if dark else LIGHT_THEME
-
-
 def font() -> tuple[str, int]:
     return ("Microsoft YaHei UI", 10) if sys.platform == "win32" else ("Helvetica", 10)
-
-
 def num_font(size: int, weight: str = "normal") -> tuple[str, int, str]:
     return ("Consolas", size, weight) if sys.platform == "win32" else ("Courier New", size, weight)
-
-
 def headline(text: str) -> str:
     for line in (text or "").splitlines():
         line = line.strip()
         if line:
             return line
     return "未知错误"
-
-
 def format_bytes(size: int) -> str:
     value = float(max(0, int(size)))
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -139,15 +124,11 @@ def format_bytes(size: int) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
         value /= 1024
     return f"{value:.0f} B"
-
-
 def format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-
-
 def enable_dpi_awareness() -> None:
     if sys.platform != "win32":
         return

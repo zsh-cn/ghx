@@ -1,4 +1,3 @@
-
 import asyncio
 import contextlib
 import itertools
@@ -16,26 +15,19 @@ from store import Endpoints
 APP_TITLE = "GHX"
 CORE_WARMUP_TIMEOUT = 12.0
 _RUNNER_UID = itertools.count(1)
-
-
 def quietly(what: str, fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except Exception as exc:
         logfile.debug(f"{what}：{exc.__class__.__name__}: {exc}", category="GHX")
         return None
-
-
 async def aquietly(what: str, fn_or_coro, *args, **kwargs) -> None:
     try:
         coro = fn_or_coro(*args, **kwargs) if (args or kwargs) else fn_or_coro
         await coro
     except Exception as exc:
         logfile.debug(f"{what}：{exc.__class__.__name__}: {exc}", category="GHX")
-
-
 class Engine(threading.Thread):
-
     def __init__(self, bus: queue.Queue) -> None:
         super().__init__(daemon=True, name="ghx-engine")
         self.bus = bus
@@ -58,7 +50,6 @@ class Engine(threading.Thread):
         self._git_proxy: dict | None = None
         self.dns_server: dnsserver.DnsInterceptor | None = None
         self._dns_snapshot: list[dict] | None = None
-
     def run(self) -> None:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -75,7 +66,6 @@ class Engine(threading.Thread):
         finally:
             self._drain_tasks()
             self.loop.close()
-
     def _drain_tasks(self) -> None:
         pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
         for task in pending:
@@ -83,7 +73,6 @@ class Engine(threading.Thread):
         if pending:
             self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         quietly("关闭异步生成器", self.loop.run_until_complete, self.loop.shutdown_asyncgens())
-
     async def _main(self) -> None:
         config.HOME_DIR.mkdir(parents=True, exist_ok=True)
         logfile.write(f"开始加速（{APP_TITLE} {config.VERSION}）", category="GHX")
@@ -189,7 +178,6 @@ class Engine(threading.Thread):
             self._spawn(self._warm_rest())
         await self._stop_event.wait()
         await self._cleanup()
-
     def _resolve_mode(self) -> str:
         preference = str(config.MODE or "auto").lower()
         can_hosts = syscfg.can_write_hosts()
@@ -208,7 +196,6 @@ class Engine(threading.Thread):
         if preference in ("pac", "proxy", "system"):
             return preference
         return "hosts" if can_hosts else "pac"
-
     async def _start_dns_intercept(self) -> None:
         snapshot = await asyncio.to_thread(syscfg.dns_snapshot)
         if not snapshot:
@@ -248,7 +235,6 @@ class Engine(threading.Thread):
             self.ports = dict(self.server.ports)
             return
         self._log("系统 DNS 已指向本机（备用 223.5.5.5 / 2400:3200::1）", category="Syscfg")
-
     async def _start_server(self) -> dict[str, int]:
         if self.mode not in ("hosts", "dns"):
             return await self.server.start(proxy_only=True)
@@ -264,11 +250,9 @@ class Engine(threading.Thread):
         if "ssh" in self.server.skipped:
             self.bus.put(("notice", ("ssh_skipped", str(config.SSH_PORT_BASE), self.uid)))
         return ports
-
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
-
     async def _warm_rest(self) -> None:
         if self.resolver is None or upstream_proxy() is not None:
             return
@@ -277,13 +261,10 @@ class Engine(threading.Thread):
         await aquietly("预热其余域名", self.resolver.test_speed, rest)
         if self.server is not None:
             await aquietly("预连接常用服务", self.server.prefetch, list(config.CORE_DOMAINS)[:4])
-
     def _progress(self, done: int, total: int) -> None:
         self.bus.put(("warmup", (done, total, self.uid)))
-
     def _log(self, message: str, level: str = "Info", category: str = "GHX") -> None:
         logfile.write(message, level=level, category=category)
-
     def _state_payload(self) -> dict:
         return {
             "mode": self.mode,
@@ -295,7 +276,6 @@ class Engine(threading.Thread):
             "sslverify": self._sslverify,
             "sslverify_changed": self._sslverify_changed,
         }
-
     def _take_over(self) -> None:
         self._override = None
         self._pac_snapshot = None
@@ -312,7 +292,6 @@ class Engine(threading.Thread):
             self._take_over_proxy()
         logfile.write(f"接管完成：{self.mode}", category="GHX")
         self.bus.put(("mode", (self.mode, self.uid)))
-
     def _take_over_hosts(self) -> None:
         self._override = syscfg.proxy_override_get()
         syscfg.save_state(self._state_payload())
@@ -330,7 +309,6 @@ class Engine(threading.Thread):
                 self._sslverify_changed = True
                 syscfg.save_state(self._state_payload())
                 syscfg.set_git_sslverify("false")
-
     def _take_over_dns(self) -> None:
         if syscfg.git_available():
             self._sslverify = syscfg.git_sslverify()
@@ -338,7 +316,6 @@ class Engine(threading.Thread):
             quietly("保存状态文件", syscfg.save_state, self._state_payload())
             syscfg.set_git_sslverify("false")
         logfile.write("DNS 拦截接管完成", category="GHX")
-
     def _take_over_pac(self) -> None:
         self._pac_snapshot = syscfg.proxy_snapshot()
         if self._override is not None:
@@ -352,7 +329,6 @@ class Engine(threading.Thread):
             logfile.write("系统代理写入失败，PAC 未生效", level="Warn", category="Syscfg")
         if self._git_proxy is not None:
             syscfg.git_proxy_apply(self.ports["proxy"])
-
     def _take_over_system(self) -> None:
         self._pac_snapshot = syscfg.proxy_snapshot()
         if syscfg.git_available():
@@ -366,14 +342,12 @@ class Engine(threading.Thread):
             self.bus.put(("notice", ("system_proxy_failed", "", self.uid)))
         if self._git_proxy is not None:
             syscfg.git_proxy_apply(port)
-
     def _take_over_proxy(self) -> None:
         port = self.ports.get("proxy", config.PROXY_PORT_BASE)
         logfile.write(
             f"仅正向代理模式：127.0.0.1:{port}，未修改系统设置", category="GHX"
         )
         self.bus.put(("notice", ("proxy_hint", str(port), self.uid)))
-
     def _restore(self) -> None:
         dns_failed = False
         if self._dns_snapshot:
@@ -401,7 +375,6 @@ class Engine(threading.Thread):
         if not dns_failed:
             quietly("清理状态文件", syscfg.clear_state)
         logfile.write("已还原系统设置", category="Syscfg")
-
     async def _cleanup(self) -> None:
         logfile.write("停止加速", category="GHX")
         if self.resolver is not None:
@@ -414,7 +387,6 @@ class Engine(threading.Thread):
             await aquietly("停止本机服务", self.server.stop())
         self._stopped = True
         self.bus.put(("proxy_state", ("stopped", "", self.uid)))
-
     def stop(self) -> None:
         self._stop_requested = True
         loop = self.loop
@@ -424,11 +396,9 @@ class Engine(threading.Thread):
         if event is None or not event.is_set():
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._wake)
-
     def _wake(self) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
-
     def status_rows(self) -> list[dict] | None:
         if self.resolver is None or self._stopped:
             return None
@@ -437,8 +407,6 @@ class Engine(threading.Thread):
         except Exception as exc:
             logfile.debug(f"读取运行状态失败：{exc!r}", category="GHX")
             return None
-
-
 def recover_from_state() -> bool:
     state = syscfg.load_state()
     if state is None:

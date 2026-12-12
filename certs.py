@@ -17,12 +17,8 @@ CA_DAYS = 3650
 LEAF_DAYS = 365
 LEAF_RENEW_AFTER = 300 * 86400
 FALLBACK_NAME = "ghx-local"
-
-
 class CertError(RuntimeError):
     pass
-
-
 def find_openssl() -> str | None:
     for base in (getattr(sys, "_MEIPASS", None), str(config.app_dir())):
         if not base:
@@ -65,12 +61,8 @@ def find_openssl() -> str | None:
         if path.is_file():
             return str(path)
     return None
-
-
 def _no_window() -> int:
     return 0x08000000 if sys.platform == "win32" else 0
-
-
 def _openssl_env() -> dict[str, str]:
     env = os.environ.copy()
     base = Path(getattr(sys, "_MEIPASS", None) or config.app_dir())
@@ -79,8 +71,6 @@ def _openssl_env() -> dict[str, str]:
             env["OPENSSL_CONF"] = str(candidate)
             break
     return env
-
-
 def _run(args: list[str], *, timeout: float = 60.0) -> str:
     try:
         proc = subprocess.run(
@@ -101,17 +91,11 @@ def _run(args: list[str], *, timeout: float = 60.0) -> str:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise CertError(detail[-1] if detail else "openssl 执行失败")
     return proc.stdout
-
-
 def _safe_name(domain: str) -> str:
     name = domain.lower().strip(".")
     name = name.replace("*.", "wildcard.")
     return re.sub(r"[^a-z0-9._-]", "_", name) or FALLBACK_NAME
-
-
 HARDEN_MARKER = ".hardened"
-
-
 def _harden(path: Path) -> None:
     if sys.platform == "win32":
         user = os.environ.get("USERNAME") or ""
@@ -127,8 +111,6 @@ def _harden(path: Path) -> None:
     else:
         with contextlib.suppress(OSError):
             os.chmod(path, 0o600)
-
-
 def _harden_existing() -> None:
     marker = config.CA_DIR / HARDEN_MARKER
     if marker.is_file():
@@ -141,10 +123,7 @@ def _harden_existing() -> None:
             _harden(path)
     with contextlib.suppress(OSError):
         marker.write_text("private keys restricted to current user\n", encoding="ascii")
-
-
 class CertService:
-
     def __init__(self, domain_set: config.DomainSet | None = None) -> None:
         self.domain_set = domain_set or config.DomainSet()
         self.openssl = find_openssl()
@@ -154,7 +133,6 @@ class CertService:
         self._server_ctx: ssl.SSLContext | None = None
         self._client_ctx: ssl.SSLContext | None = None
         self._thumbprint = ""
-
     def ensure_ca(self) -> bool:
         config.CA_DIR.mkdir(parents=True, exist_ok=True)
         config.LEAF_DIR.mkdir(parents=True, exist_ok=True)
@@ -184,7 +162,6 @@ class CertService:
                 ]
             )
             return True
-
     def install_trust(self) -> bool:
         if not config.CA_CERT_FILE.is_file():
             return False
@@ -211,7 +188,6 @@ class CertService:
             if proc.returncode == 0:
                 ok = True
         return ok
-
     def _in_store(self, certutil: str, thumb: str) -> bool:
         for extra in (["-user"], []):
             try:
@@ -226,7 +202,6 @@ class CertService:
             if proc.returncode == 0:
                 return True
         return False
-
     def remove_trust(self) -> bool:
         certutil = shutil.which("certutil")
         if not certutil:
@@ -250,7 +225,6 @@ class CertService:
         if thumb:
             return not self._in_store(certutil, thumb)
         return True
-
     def thumbprint(self) -> str:
         if self._thumbprint:
             return self._thumbprint
@@ -258,7 +232,6 @@ class CertService:
             der = ssl.PEM_cert_to_DER_cert(config.CA_CERT_FILE.read_text("ascii"))
             self._thumbprint = hashlib.sha1(der).hexdigest().upper()
         return self._thumbprint
-
     def _ensure_leaf(self, name: str) -> tuple[Path, Path]:
         crt = config.LEAF_DIR / f"{_safe_name(name)}.crt"
         key = config.LEAF_DIR / f"{_safe_name(name)}.key"
@@ -316,7 +289,6 @@ class CertService:
                     path.unlink()
         _harden(key)
         return crt, key
-
     def _pick_name(self, domain: str) -> str:
         if domain in config.HOSTS_DOMAINS:
             return domain
@@ -324,7 +296,6 @@ class CertService:
             if pattern.match(domain):
                 return pattern.text
         return FALLBACK_NAME
-
     def context_for(self, domain: str) -> ssl.SSLContext:
         domain = (domain or "").strip().lower().rstrip(".")
         name = self._pick_name(domain) if domain else FALLBACK_NAME
@@ -345,14 +316,12 @@ class CertService:
             with self._lock:
                 self._contexts[name] = ctx
             return ctx
-
     def prepare(self, domain: str) -> None:
         domain = (domain or "").strip().lower().rstrip(".")
         if not domain or not self.domain_set.match(domain):
             return
         with contextlib.suppress(Exception):
             self.context_for(domain)
-
     def _cached_for(self, domain: str) -> ssl.SSLContext | None:
         try:
             name = self._pick_name(domain) if domain else FALLBACK_NAME
@@ -360,16 +329,13 @@ class CertService:
             name = FALLBACK_NAME
         with self._lock:
             return self._contexts.get(name)
-
     def _schedule(self, domain: str) -> None:
         threading.Thread(
             target=self.prepare, args=(domain,), name="ghx-cert", daemon=True
         ).start()
-
     def prewarm(self) -> None:
         self._ensure_leaf(FALLBACK_NAME)
         threading.Thread(target=self._prewarm_rest, name="ghx-cert-prewarm", daemon=True).start()
-
     def _prewarm_rest(self) -> None:
         try:
             names = {
@@ -386,14 +352,12 @@ class CertService:
                     list(pool.map(self._ensure_leaf, pending))
         except Exception:
             pass
-
     def _fresh(self, name: str) -> bool:
         crt = config.LEAF_DIR / f"{_safe_name(name)}.crt"
         key = config.LEAF_DIR / f"{_safe_name(name)}.key"
         if not (crt.is_file() and key.is_file()):
             return False
         return time.time() - crt.stat().st_mtime < LEAF_RENEW_AFTER
-
     def server_context(self) -> ssl.SSLContext:
         if self._server_ctx is not None:
             return self._server_ctx
@@ -407,7 +371,6 @@ class CertService:
             ctx.load_cert_chain(str(crt), str(key))
             with contextlib.suppress(NotImplementedError):
                 ctx.set_alpn_protocols(["http/1.1"])
-
             def on_sni(
                 sslobj: ssl.SSLObject, servername: str | None, _ctx: ssl.SSLContext
             ) -> None:
@@ -421,7 +384,6 @@ class CertService:
             ctx.set_servername_callback(on_sni)
             self._server_ctx = ctx
             return ctx
-
     def client_context(self) -> ssl.SSLContext:
         if self._client_ctx is not None:
             return self._client_ctx
@@ -433,8 +395,6 @@ class CertService:
             ctx.set_alpn_protocols(["http/1.1"])
         self._client_ctx = ctx
         return ctx
-
-
 def cert_names(cert: dict | None) -> list[str]:
     if not cert:
         return []
@@ -447,8 +407,6 @@ def cert_names(cert: dict | None) -> list[str]:
             if key == "commonName":
                 names.append(str(value).lower())
     return names
-
-
 def name_matches(names: list[str], domain: str) -> bool:
     domain = domain.lower().rstrip(".")
     for name in names:
@@ -460,15 +418,11 @@ def name_matches(names: list[str], domain: str) -> bool:
             if domain.endswith(base) and domain.count(".") == name.count("."):
                 return True
     return False
-
-
 def _site(name: str) -> str:
     parts = [part for part in name.lower().strip(".").split(".") if part]
     if name.startswith("*."):
         parts = parts[1:]
     return ".".join(parts[-2:]) if len(parts) >= 2 else ".".join(parts)
-
-
 def name_matches_family(names: list[str], domain: str) -> bool:
     site = _site(domain)
     if not site:
@@ -477,8 +431,6 @@ def name_matches_family(names: list[str], domain: str) -> bool:
         if _site(name) == site:
             return True
     return False
-
-
 def verify_peer(names: list[str], domain: str, allow_family: bool = False) -> bool:
     if name_matches(names, domain):
         return True

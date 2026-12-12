@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import atexit
 import os
 import shutil
@@ -9,18 +8,14 @@ import tempfile
 import threading
 import zlib
 from typing import Callable
-
 _IS_WIN = sys.platform == "win32"
-
 if _IS_WIN:
     import ctypes
     from ctypes import wintypes
-
     HANDLE = ctypes.c_void_p
     UINT = ctypes.c_uint
     DWORD = ctypes.c_ulong
     LRESULT = ctypes.c_ssize_t
-
     WM_NULL = 0x0000
     WM_DESTROY = 0x0002
     WM_CLOSE = 0x0010
@@ -29,63 +24,49 @@ if _IS_WIN:
     WM_LBUTTONUP = 0x0202
     WM_LBUTTONDBLCLK = 0x0203
     WM_RBUTTONUP = 0x0205
-
     NIM_ADD = 0
     NIM_MODIFY = 1
     NIM_DELETE = 2
-
     NIF_MESSAGE = 0x01
     NIF_ICON = 0x02
     NIF_TIP = 0x04
     NIF_INFO = 0x10
-
     NIIF_INFO = 0x01
     NIIF_NOSOUND = 0x10
-
     MF_STRING = 0x0000
     MF_SEPARATOR = 0x0800
     MF_GRAYED = 0x0001
     MF_CHECKED = 0x0008
     MF_POPUP = 0x0010
-
     TPM_RIGHTBUTTON = 0x0002
     TPM_RETURNCMD = 0x0100
     TPM_NONOTIFY = 0x0080
-
     IMAGE_ICON = 1
     LR_LOADFROMFILE = 0x0010
-
     WM_SETICON = 0x0080
     ICON_SMALL = 0
     ICON_BIG = 1
-
     GWL_STYLE = -16
     WS_MAXIMIZEBOX = 0x00010000
     WS_MINIMIZEBOX = 0x00020000
     WS_THICKFRAME = 0x00040000
     WS_SIZEBOX = WS_THICKFRAME
-
     SWP_NOSIZE = 0x0001
     SWP_NOMOVE = 0x0002
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
     SWP_FRAMECHANGED = 0x0020
-
     SW_RESTORE = 9
     HWND_TOPMOST = HANDLE(-1)
     HWND_NOTOPMOST = HANDLE(-2)
-
     SM_CXSMICON = 49
     SM_CYSMICON = 50
     SM_CXICON = 11
     SM_CYICON = 12
-
     IDI_APPLICATION = 32512
-
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
     class GUID(ctypes.Structure):
         _fields_ = [
             ("Data1", DWORD),
@@ -93,7 +74,6 @@ if _IS_WIN:
             ("Data3", ctypes.c_ushort),
             ("Data4", ctypes.c_ubyte * 8),
         ]
-
     class NOTIFYICONDATAW(ctypes.Structure):
         _fields_ = [
             ("cbSize", DWORD),
@@ -112,7 +92,6 @@ if _IS_WIN:
             ("guidItem", GUID),
             ("hBalloonIcon", HANDLE),
         ]
-
     class WNDCLASSW(ctypes.Structure):
         _fields_ = [
             ("style", UINT),
@@ -126,9 +105,7 @@ if _IS_WIN:
             ("lpszMenuName", ctypes.c_wchar_p),
             ("lpszClassName", ctypes.c_wchar_p),
         ]
-
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HANDLE, UINT, UINT, ctypes.c_ssize_t)
-
     user32.RegisterClassW.argtypes = (ctypes.POINTER(WNDCLASSW),)
     user32.RegisterClassW.restype = ctypes.c_ushort
     user32.CreateWindowExW.argtypes = (
@@ -209,7 +186,6 @@ if _IS_WIN:
     kernel32.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
     kernel32.GetModuleHandleW.restype = HANDLE
     kernel32.GetCurrentThreadId.restype = DWORD
-
     _IDLE_COLOR = (37, 99, 235)
     _RUNNING_COLOR = (5, 150, 105)
     _ERROR_COLOR = (220, 38, 38)
@@ -217,10 +193,7 @@ else:
     user32 = shell32 = kernel32 = None
     wintypes = None
     _IDLE_COLOR = _RUNNING_COLOR = _ERROR_COLOR = (0, 0, 0)
-
-
 _ICON_COLORS = {"idle": _IDLE_COLOR, "running": _RUNNING_COLOR, "error": _ERROR_COLOR}
-
 _BOLT = (
     (0.56, 0.10), (0.27, 0.56), (0.46, 0.56),
     (0.42, 0.90), (0.73, 0.44), (0.53, 0.44),
@@ -239,8 +212,6 @@ _ICON_ID = 1
 _MENU_SHOW = 1
 _MENU_TOGGLE = 2
 _MENU_QUIT = 3
-
-
 def _inside_polygon(x: float, y: float, polygon) -> bool:
     inside = False
     count = len(polygon)
@@ -253,8 +224,6 @@ def _inside_polygon(x: float, y: float, polygon) -> bool:
                 inside = not inside
         j = i
     return inside
-
-
 def _render(size: int, color: tuple[int, int, int]) -> list[list[tuple[int, int, int, int]]]:
     samples = _SUPERSAMPLE * _SUPERSAMPLE
     radius2 = _DISC_RADIUS ** 2
@@ -292,12 +261,9 @@ def _render(size: int, color: tuple[int, int, int]) -> list[list[tuple[int, int,
                 )
         rows.append(row)
     return rows
-
-
 def _png_bytes(rows: list[list[tuple[int, int, int, int]]]) -> bytes:
     size = len(rows)
     raw = b"".join(b"\x00" + bytes(v for px in row for v in px) for row in rows)
-
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (
             struct.pack(">I", len(data))
@@ -305,15 +271,12 @@ def _png_bytes(rows: list[list[tuple[int, int, int, int]]]) -> bytes:
             + data
             + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
         )
-
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(raw, 9))
         + chunk(b"IEND", b"")
     )
-
-
 def _ico_bytes(color: tuple[int, int, int], sizes=_FALLBACK_SIZES) -> bytes:
     images: list[bytes] = []
     entries: list[tuple[int, int]] = []
@@ -342,18 +305,12 @@ def _ico_bytes(color: tuple[int, int, int], sizes=_FALLBACK_SIZES) -> bytes:
         )
         offset += length
     return directory + b"".join(images)
-
-
 def _base_dir() -> str:
     bundle = getattr(sys, "_MEIPASS", None)
     if bundle:
         return str(bundle)
     return os.path.dirname(os.path.abspath(__file__))
-
-
 _fallback_dir = ""
-
-
 def _fallback_file(name: str) -> str:
     global _fallback_dir
     if not _fallback_dir or not os.path.isdir(_fallback_dir):
@@ -365,8 +322,6 @@ def _fallback_file(name: str) -> str:
         with open(path, "wb") as handle:
             handle.write(_ico_bytes(_ICON_COLORS.get(name, _IDLE_COLOR)))
     return path
-
-
 def icon_file(name: str = "idle") -> str:
     filename = _ICON_FILES.get(name, _ICON_FILES["idle"])[0]
     path = os.path.join(_base_dir(), filename)
@@ -379,8 +334,6 @@ def icon_file(name: str = "idle") -> str:
         return _fallback_file(name)
     except Exception:
         return path
-
-
 def set_window_icon(widget, path: str | None = None) -> None:
     if not _IS_WIN:
         return
@@ -399,8 +352,6 @@ def set_window_icon(widget, path: str | None = None) -> None:
                 user32.SendMessageW(hwnd, WM_SETICON, kind, handle)
         except Exception:
             pass
-
-
 def lock_window(widget) -> bool:
     if not _IS_WIN:
         return False
@@ -422,16 +373,7 @@ def lock_window(widget) -> bool:
         return True
     except Exception:
         return False
-
-
 def raise_window(widget) -> bool:
-    """把窗口带到前台并激活，即使它只是缩在任务栏里、不在最前。
-
-    Windows 只允许“最近收到用户输入的线程”设置前台窗口，托盘点击
-    发生在托盘线程、主窗口却属于主线程，直接 SetForegroundWindow 会被
-    系统静默拒绝。这里先把当前线程挂到前台窗口所属线程上借来权限，
-    抬升完成后再解除挂接。
-    """
     if not _IS_WIN:
         return False
     try:
@@ -469,10 +411,7 @@ def raise_window(widget) -> bool:
         return True
     except Exception:
         return False
-
-
 class Tray:
-
     def __init__(
         self,
         post: Callable[[Callable[[], None]], None],
@@ -504,8 +443,6 @@ class Tray:
         self._thread = threading.Thread(target=self._run, name="ghx-tray", daemon=True)
         self._thread.start()
         self._ready.wait(3.0)
-
-
     def _run(self) -> None:
         try:
             self._thread_id = kernel32.GetCurrentThreadId()
@@ -525,7 +462,6 @@ class Tray:
             user32.TranslateMessage(ctypes.byref(message))
             user32.DispatchMessageW(ctypes.byref(message))
         self._teardown()
-
     def _create(self) -> None:
         instance = kernel32.GetModuleHandleW(None)
         self._wndproc_ref = WNDPROC(self._wndproc)
@@ -545,7 +481,6 @@ class Tray:
         self.icon_path = icon_file("idle")
         self._apply(add=True)
         self.available = bool(self._added)
-
     def _load_icon(self, name: str):
         handle = None
         try:
@@ -558,8 +493,6 @@ class Tray:
         if not handle:
             handle = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
         return handle
-
-
     def _apply(self, add: bool = False) -> None:
         if not self._hwnd:
             return
@@ -573,7 +506,6 @@ class Tray:
         nid.szTip = self._tooltip[:127]
         action = NIM_ADD if add or not self._added else NIM_MODIFY
         self._added = bool(shell32.Shell_NotifyIconW(action, ctypes.byref(nid)))
-
     def update(
         self,
         tooltip: str | None = None,
@@ -593,7 +525,6 @@ class Tray:
             if icon is not None:
                 self._current_icon = icon if icon in _ICON_COLORS else "idle"
             self._apply()
-
     def notify(self, title: str, text: str) -> None:
         if not self.available or not self._hwnd:
             return
@@ -606,7 +537,6 @@ class Tray:
         nid.szInfo = text[:255]
         nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
-
     def _popup(self) -> None:
         menu = user32.CreatePopupMenu()
         if not menu:
@@ -635,7 +565,6 @@ class Tray:
             self._post(self._on_toggle)
         elif choice == _MENU_QUIT:
             self._post(self._on_quit)
-
     def _wndproc(self, hwnd, message, wparam, lparam):
         try:
             if message == _CALLBACK_MESSAGE:
@@ -658,8 +587,6 @@ class Tray:
         except Exception:
             return 0
         return user32.DefWindowProcW(hwnd, message, wparam, lparam)
-
-
     def close(self) -> None:
         if not _IS_WIN:
             return
@@ -681,7 +608,6 @@ class Tray:
         if thread is not None and thread.is_alive() and self._thread_id:
             user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
             thread.join(timeout=1.0)
-
     def _teardown(self) -> None:
         for handle in self._icons.values():
             if handle:
@@ -697,8 +623,6 @@ class Tray:
             except Exception:
                 pass
         self._wndproc_ref = None
-
-
 def write_icons(directory: str | None = None) -> list[str]:
     target = directory or os.path.dirname(os.path.abspath(__file__))
     written = []
@@ -708,8 +632,6 @@ def write_icons(directory: str | None = None) -> list[str]:
             handle.write(_ico_bytes(_ICON_COLORS[name], sizes))
         written.append(path)
     return written
-
-
 if __name__ == "__main__":
     for item in write_icons():
         print(f"{item}  {os.path.getsize(item)} bytes")

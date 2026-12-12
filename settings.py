@@ -1,14 +1,11 @@
 from __future__ import annotations
-
 import ipaddress
 import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
-
 import config
-
 MODE_AUTO = "auto"
 MODE_HOSTS = "hosts"
 MODE_DNS = "dns"
@@ -31,8 +28,6 @@ IPV6_CHOICES: tuple[tuple[str, str], ...] = (
     ("off", "只用 IPv4"),
 )
 IPV6_LABELS = dict(IPV6_CHOICES)
-
-
 def _as_bool(value: object, fallback: bool = True) -> bool:
     if isinstance(value, bool):
         return value
@@ -45,8 +40,6 @@ def _as_bool(value: object, fallback: bool = True) -> bool:
     if isinstance(value, (int, float)):
         return bool(value)
     return fallback
-
-
 def _clamp(value: object, low: float, high: float, fallback: float, *, integer: bool = False):
     try:
         number = float(value)
@@ -56,8 +49,6 @@ def _clamp(value: object, low: float, high: float, fallback: float, *, integer: 
         number = float(fallback)
     number = max(low, min(high, number))
     return int(round(number)) if integer else float(number)
-
-
 def _valid_endpoint(value: str) -> bool:
     value = value.strip()
     if not value:
@@ -74,8 +65,6 @@ def _valid_endpoint(value: str) -> bool:
         return ipaddress.ip_address(value).version == 4
     except ValueError:
         return False
-
-
 def _clean_servers(raw: object) -> list[str]:
     if isinstance(raw, str):
         items = raw.replace(",", "\n").splitlines()
@@ -94,8 +83,6 @@ def _clean_servers(raw: object) -> list[str]:
         if len(servers) >= 8:
             break
     return servers or list(config.DEFAULT_DNS_SERVERS)
-
-
 def _clean_proxy(raw: object) -> str:
     value = str(raw or "").strip()
     if not value:
@@ -111,11 +98,8 @@ def _clean_proxy(raw: object) -> str:
     if not parts.hostname:
         return ""
     return value
-
-
 @dataclass
 class Settings:
-
     mode: str = MODE_AUTO
     dns_servers: list[str] = field(default_factory=lambda: list(config.DEFAULT_DNS_SERVERS))
     dns_fallback: bool = True
@@ -145,7 +129,6 @@ class Settings:
     log_level: str = "Info"
     tray_hint_shown: bool = False
     version: int = config.SETTINGS_VERSION
-
     def normalize(self) -> "Settings":
         mode = str(self.mode or MODE_AUTO).strip().lower()
         self.mode = mode if mode in MODE_LABELS else MODE_AUTO
@@ -190,7 +173,6 @@ class Settings:
         self.tray_hint_shown = bool(self.tray_hint_shown)
         self.version = config.SETTINGS_VERSION
         return self
-
     def apply(self) -> "Settings":
         self.normalize()
         config.MODE = self.mode
@@ -221,13 +203,10 @@ class Settings:
         config.HTTP_TO_HTTPS = self.http_to_https
         config.LOG_LEVEL = self.log_level
         return self
-
     def to_payload(self) -> dict:
         payload = asdict(self)
         payload["dns_servers"] = list(self.dns_servers)
         return payload
-
-
 def from_mapping(payload: dict | None) -> Settings:
     data = payload if isinstance(payload, dict) else {}
     settings = Settings(
@@ -261,12 +240,8 @@ def from_mapping(payload: dict | None) -> Settings:
         tray_hint_shown=_as_bool(data.get("tray_hint_shown", False), False),
     )
     return settings.normalize()
-
-
 def defaults() -> Settings:
     return Settings().normalize()
-
-
 def load(path: Path | None = None) -> Settings:
     target = Path(path) if path is not None else config.SETTINGS_FILE
     try:
@@ -275,8 +250,6 @@ def load(path: Path | None = None) -> Settings:
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return defaults()
     return from_mapping(payload)
-
-
 def save(settings: Settings, path: Path | None = None) -> bool:
     target = Path(path) if path is not None else config.SETTINGS_FILE
     payload = settings.normalize().to_payload()
@@ -289,8 +262,6 @@ def save(settings: Settings, path: Path | None = None) -> bool:
         return True
     except OSError:
         return False
-
-
 def reset(path: Path | None = None) -> Settings:
     settings = defaults()
     save(settings, path)

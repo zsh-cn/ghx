@@ -40,8 +40,6 @@ REASONS = {
     502: "Bad Gateway",
     503: "Service Unavailable",
 }
-
-
 def _header_index(headers: list[tuple[str, str]]) -> dict[str, str]:
     index: dict[str, str] = {}
     for name, value in headers:
@@ -49,24 +47,16 @@ def _header_index(headers: list[tuple[str, str]]) -> dict[str, str]:
         if key not in index:
             index[key] = value
     return index
-
-
 class ProxyError(Exception):
-
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
-
-
 class PortBusy(RuntimeError):
-
     def __init__(self, port: int) -> None:
         super().__init__(
             f"端口 {port} 已被占用，浏览器只会连到这个端口，请先腾出它再启动"
         )
         self.port = port
-
-
 @dataclass
 class FlowStats:
     requests: int = 0
@@ -75,13 +65,9 @@ class FlowStats:
     retries: int = 0
     failures: int = 0
     pool_hits: int = 0
-
-
 class UpstreamPool:
-
     def __init__(self) -> None:
         self._idle: dict[tuple[str, int], list[tuple[float, Conn]]] = {}
-
     @staticmethod
     def _expired(conn: Conn) -> bool:
         limit = max(0, int(config.POOL_MAX_REQUESTS or 0))
@@ -92,11 +78,9 @@ class UpstreamPool:
         if age and created and time.monotonic() - created > age:
             return True
         return False
-
     def count(self, key: tuple[str, int]) -> int:
         items = self._idle.get(key)
         return len(items) if items else 0
-
     def take(self, key: tuple[str, int]) -> Conn | None:
         items = self._idle.get(key)
         if not items:
@@ -116,7 +100,6 @@ class UpstreamPool:
             return conn
         self._idle.pop(key, None)
         return None
-
     def release(self, key: tuple[str, int], conn: Conn) -> None:
         if (
             not config.POOL
@@ -140,7 +123,6 @@ class UpstreamPool:
             _stamp, old = items.pop(0)
             old.abort()
         self._trim()
-
     def _trim(self) -> None:
         total = sum(len(items) for items in self._idle.values())
         limit = max(1, int(config.POOL_TOTAL))
@@ -165,48 +147,43 @@ class UpstreamPool:
                     break
             if not items:
                 self._idle.pop(key, None)
-
+    def drop_key(self, key: tuple[str, int]) -> None:
+        items = self._idle.pop(key, None)
+        if not items:
+            return
+        for _stamp, conn in items:
+            conn.abort()
     def clear(self) -> None:
         for items in self._idle.values():
             for _stamp, conn in items:
                 conn.abort()
         self._idle.clear()
-
-
 class RelayState:
-
-    __slots__ = ("started",)
-
+    __slots__ = ("started", "body_read", "body_started", "captured", "capture_ok")
     def __init__(self) -> None:
         self.started = False
-
-
+        self.body_read = 0
+        self.body_started = False
+        self.captured: bytearray | None = None
+        self.capture_ok = False
 class _HeadersMixin:
-
     __slots__ = ()
-
     headers: list[tuple[str, str]]
     _index: dict[str, str] | None
-
     def header(self, name: str) -> str:
         if self._index is None:
             self._index = _header_index(self.headers)
         return self._index.get(name.lower(), "")
-
     def has(self, name: str, needle: str) -> bool:
         return needle.lower() in self.header(name).lower()
-
     @property
     def keep_alive(self) -> bool:
         connection = self.header("connection").lower()
         if self.version.upper() == "HTTP/1.0":
             return "keep-alive" in connection
         return "close" not in connection
-
-
 class Request(_HeadersMixin):
     __slots__ = ("method", "target", "version", "headers", "scheme", "host", "port", "path", "_index")
-
     def __init__(self) -> None:
         self.method = "GET"
         self.target = "/"
@@ -217,11 +194,9 @@ class Request(_HeadersMixin):
         self.port = 0
         self.path = "/"
         self._index: dict[str, str] | None = None
-
     @property
     def upgrade(self) -> bool:
         return bool(self.header("upgrade"))
-
     @property
     def body_framing(self) -> tuple[str, int]:
         if "chunked" in self.header("transfer-encoding").lower():
@@ -230,7 +205,6 @@ class Request(_HeadersMixin):
         if length.isdigit():
             return "length", int(length)
         return "none", 0
-
     @classmethod
     def parse(cls, head: bytes, default_scheme: str = "https", default_port: int = 443) -> "Request":
         text = head.decode("latin-1")
@@ -284,7 +258,6 @@ class Request(_HeadersMixin):
         request.host = request.host.strip("[]").rstrip(".")
         request._index = _header_index(request.headers)
         return request
-
     def build(self, keep_alive: bool) -> bytes:
         upgrading = self.upgrade
         chunked = self.body_framing[0] == "chunked"
@@ -306,18 +279,14 @@ class Request(_HeadersMixin):
         else:
             out.append("Connection: keep-alive" if keep_alive else "Connection: close")
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
-
-
 class Response(_HeadersMixin):
     __slots__ = ("status", "version", "headers", "reason", "_index")
-
     def __init__(self) -> None:
         self.status = 0
         self.version = "HTTP/1.1"
         self.headers: list[tuple[str, str]] = []
         self.reason = ""
         self._index: dict[str, str] | None = None
-
     @property
     def body_framing(self) -> str:
         if "chunked" in self.header("transfer-encoding").lower():
@@ -325,12 +294,10 @@ class Response(_HeadersMixin):
         if self.header("content-length").isdigit():
             return "length"
         return "eof"
-
     @property
     def length(self) -> int:
         value = self.header("content-length")
         return int(value) if value.isdigit() else 0
-
     @classmethod
     def parse(cls, head: bytes) -> "Response":
         text = head.decode("latin-1")
@@ -353,7 +320,6 @@ class Response(_HeadersMixin):
             response.headers.append((name.strip(), value.strip()))
         response._index = _header_index(response.headers)
         return response
-
     def build(self, keep_alive: bool) -> bytes:
         out = [f"{self.version} {self.status} {self.reason}".rstrip()]
         for name, value in self.headers:
@@ -362,8 +328,6 @@ class Response(_HeadersMixin):
             out.append(f"{name}: {value}")
         out.append("Connection: keep-alive" if keep_alive else "Connection: close")
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
-
-
 def _error_response(status: int, message: str) -> bytes:
     body = f"ghx: {message}\n".encode("utf-8")
     reason = {
@@ -380,22 +344,16 @@ def _error_response(status: int, message: str) -> bytes:
         "Connection: close\r\n\r\n"
     ).encode("latin-1")
     return head + body
-
-
 @dataclass(frozen=True)
 class _UpstreamProxy:
-
     scheme: str
     host: str
     port: int
     user: str = ""
     password: str = ""
-
     @property
     def socks(self) -> bool:
         return self.scheme.startswith("socks")
-
-
 def upstream_proxy() -> _UpstreamProxy | None:
     raw = str(config.UPSTREAM_PROXY or "").strip()
     if not raw:
@@ -419,8 +377,6 @@ def upstream_proxy() -> _UpstreamProxy | None:
         user=unquote(parts.username or ""),
         password=unquote(parts.password or ""),
     )
-
-
 async def _proxy_http_connect(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -450,8 +406,6 @@ async def _proxy_http_connect(
         line = await asyncio.wait_for(reader.readuntil(CRLF), timeout)
         if line == CRLF:
             return
-
-
 async def _proxy_socks5(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -498,8 +452,6 @@ async def _proxy_socks5(
     else:
         raise ProxyError(502, "上游 SOCKS5 代理应答异常")
     await asyncio.wait_for(reader.readexactly(left), timeout)
-
-
 async def _proxy_socks4(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -518,18 +470,13 @@ async def _proxy_socks4(
     reply = await asyncio.wait_for(reader.readexactly(8), timeout)
     if reply[1] != 0x5A:
         raise ProxyError(502, f"上游 SOCKS4 代理连接失败（{reply[1]}）")
-
-
 def _is_ip_literal(host: str) -> bool:
     try:
         ipaddress.ip_address(host)
     except ValueError:
         return False
     return True
-
-
 class GhxServer:
-
     def __init__(
         self,
         resolver: DomainResolver,
@@ -558,7 +505,7 @@ class GhxServer:
         self.known_hosts: frozenset[str] = frozenset()
         self.on_hosts_gap = None
         self._gap_reported: set[str] = set()
-
+        self._kick_stamps: dict[str, float] = {}
     def _report_gap(self, host: str) -> None:
         if not self.gap_watch or not host:
             return
@@ -577,7 +524,6 @@ class GhxServer:
         )
         if self.on_hosts_gap is not None:
             self.on_hosts_gap(host)
-
     def _pick_proxy_port(self, used: set[int]) -> int:
         fixed = int(config.PROXY_PORT or 0)
         if fixed and fixed not in used and config.can_bind(fixed):
@@ -585,7 +531,6 @@ class GhxServer:
         if fixed:
             self._log(f"代理端口 {fixed} 不可用，改用自动挑选", level="Warn")
         return config.pick_port(config.PROXY_PORT_BASE, used)
-
     async def start(
         self,
         *,
@@ -634,7 +579,6 @@ class GhxServer:
         self.ports["proxy"] = proxy_port
         await self._add("proxy", proxy_port, self._handle_proxy, host=self.proxy_host)
         return dict(self.ports)
-
     async def proxy_only(self) -> None:
         kept: list[tuple[str, asyncio.AbstractServer]] = []
         dropped: list[asyncio.AbstractServer] = []
@@ -655,10 +599,8 @@ class GhxServer:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.wait_closed(), timeout=3.0)
         self._log("已释放接管端口，只保留正向代理", level="Warn")
-
     async def _add(self, role: str, port: int, handler, *, host: str | None = None) -> None:
         self._servers.append((role, await self._listen(port, handler, host=host)))
-
     async def _listen(self, port: int, handler, *, host: str | None = None) -> asyncio.AbstractServer:
         return await asyncio.start_server(
             handler,
@@ -668,7 +610,6 @@ class GhxServer:
             reuse_address=True,
             backlog=256,
         )
-
     async def stop(self) -> None:
         self._closing = True
         for _role, server in self._servers:
@@ -683,12 +624,10 @@ class GhxServer:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.wait_closed(), timeout=3.0)
         self._servers.clear()
-
     async def prefetch(self, hosts: list[str], *, count: int = 1) -> None:
         if not config.POOL or not config.PREFETCH:
             return
         gate = asyncio.Semaphore(2)
-
         async def one(host: str) -> None:
             key = (host, 443)
             if self.pool.count(key) >= count or self._closing:
@@ -707,15 +646,12 @@ class GhxServer:
                 self.pool.release(key, conn)
                 self._log(f"预连接 {host}", level="Debug")
         await asyncio.gather(*(one(host) for host in hosts), return_exceptions=True)
-
     def _track(self, conn: Conn) -> Conn:
         self._conns.add(conn)
         return conn
-
     def _prepare_tls(self, sni: str) -> None:
         self.certs.prepare(sni)
         self.certs.server_context()
-
     async def _handle_https(self, reader, writer) -> None:
         conn: Conn | None = None
         try:
@@ -762,7 +698,6 @@ class GhxServer:
             else:
                 with contextlib.suppress(Exception):
                     writer.close()
-
     async def _handle_http(self, reader, writer) -> None:
         conn = self._track(Conn(reader, writer))
         try:
@@ -774,7 +709,6 @@ class GhxServer:
         finally:
             await conn.close()
             self._conns.discard(conn)
-
     async def _handle_proxy(self, reader, writer) -> None:
         conn = self._track(Conn(reader, writer))
         try:
@@ -806,10 +740,8 @@ class GhxServer:
         finally:
             await conn.close()
             self._conns.discard(conn)
-
     async def _handle_git(self, reader, writer) -> None:
         await self._raw_reverse(reader, writer, "github.com", 9418)
-
     async def _handle_ssh(self, reader, writer) -> None:
         client = self._track(Conn(reader, writer))
         upstream: Conn | None = None
@@ -827,12 +759,10 @@ class GhxServer:
             if upstream is not None:
                 await upstream.close()
                 self._conns.discard(upstream)
-
     async def _open_ssh(self) -> Conn | None:
         targets: list[tuple[str, int]] = [("github.com", 22)]
         if config.SSH_FALLBACK and self.domain_set.match("ssh.github.com"):
             targets.append(("ssh.github.com", 443))
-
         async def attempt(host: str, port: int) -> Conn:
             conn = await self._open_stream(host, port, tls=False)
             ok = False
@@ -846,13 +776,10 @@ class GhxServer:
                 raise ProxyError(502, f"{host}:{port} 没有 SSH 应答")
             conn.host, conn.port = host, port
             return conn
-
         pending: dict[asyncio.Task, tuple[str, int]] = {}
-
         async def delayed(host: str, port: int) -> Conn:
             await asyncio.sleep(config.SSH_HEDGE_DELAY)
             return await attempt(host, port)
-
         pending[asyncio.create_task(attempt(*targets[0]))] = targets[0]
         for host, port in targets[1:]:
             pending[asyncio.create_task(delayed(host, port))] = (host, port)
@@ -891,7 +818,6 @@ class GhxServer:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         return None
-
     @staticmethod
     async def _ssh_ready(conn: Conn) -> bool:
         try:
@@ -904,7 +830,6 @@ class GhxServer:
         if chunk.startswith(b"SSH-"):
             return True
         return not chunk.startswith((b"HTTP/", b"<!DOCTYPE", b"<html"))
-
     async def _reverse_http(
         self,
         client: Conn,
@@ -968,7 +893,11 @@ class GhxServer:
                 except (ConnectionError, OSError, asyncio.TimeoutError):
                     return
                 replayable = body is not None and request.method in IDEMPOTENT_METHODS
-                attempts = max(1, config.RETRY_ATTEMPTS) if replayable else 1
+                attempts = (
+                    max(1, config.RETRY_ATTEMPTS)
+                    if request.method in IDEMPOTENT_METHODS
+                    else 1
+                )
                 pool_key = (request.host, request.port)
                 if (
                     replayable
@@ -980,7 +909,17 @@ class GhxServer:
                 response: Response | None = None
                 body_ok = False
                 pool_ready = False
-                for attempt in range(attempts):
+                retries_left = attempts - 1
+                free_left = max(0, int(config.RETRY_POOL_FREE))
+                if (
+                    request.method not in IDEMPOTENT_METHODS
+                    and not config.RETRY_NON_IDEMPOTENT_POOL
+                ):
+                    free_left = 0
+                skip_pool = False
+                from_pool = False
+                captured_body: bytes | None = None
+                while True:
                     if upstream is None or upstream_key != key:
                         if upstream is not None:
                             self._release(upstream, pool_ready)
@@ -988,24 +927,36 @@ class GhxServer:
                             upstream_key = None
                         try:
                             upstream = await self._open_upstream(
-                                request.host, request.scheme, request.port
+                                request.host,
+                                request.scheme,
+                                request.port,
+                                skip_pool=skip_pool,
                             )
                         except ProxyError as exc:
                             await client.write(_error_response(exc.status, str(exc)))
                             return
                         upstream_key = key
                         pool_ready = False
+                        from_pool = bool(getattr(upstream, "pooled", False))
                         self._conns.add(upstream)
                     state = RelayState()
                     try:
                         payload = request.build(True)
                         self.stats.bytes_up += len(payload)
                         await upstream.write(payload)
-                        if body is None:
-                            await self._relay_request_body(client, upstream, request)
-                        elif body:
-                            self.stats.bytes_up += len(body)
-                            await upstream.write(body)
+                        if body is not None:
+                            state.body_started = True
+                            if body:
+                                self.stats.bytes_up += len(body)
+                                await upstream.write(body)
+                        elif captured_body is not None:
+                            state.body_started = True
+                            self.stats.bytes_up += len(captured_body)
+                            await upstream.write(captured_body)
+                        else:
+                            await self._probe_upstream_alive(upstream)
+                            state.body_started = True
+                            await self._relay_request_body(client, upstream, request, state)
                         response, body_ok = await self._relay_response(
                             client, upstream, request, state
                         )
@@ -1026,10 +977,43 @@ class GhxServer:
                         pool_ready = False
                         if not state.started:
                             self._note_failure(request.host, peer, str(exc))
-                        if attempt + 1 < attempts and not state.started:
+                        if captured_body is None and state.capture_ok:
+                            captured_body = bytes(state.captured or b"")
+                        can_replay = (
+                            body is not None
+                            or captured_body is not None
+                            or state.body_read == 0
+                        )
+                        if from_pool:
+                            self.pool.drop_key(pool_key)
+                        if (
+                            not state.started
+                            and free_left > 0
+                            and (from_pool or not state.body_started)
+                            and can_replay
+                        ):
+                            free_left -= 1
+                            skip_pool = True
                             self.stats.retries += 1
+                            self._kick_refresh(request.host)
                             self._log(
-                                f"{request.host} 上游中断，换线重试 {attempt + 2}/{attempts}",
+                                f"{request.host} 上游连接失效"
+                                f"（{type(exc).__name__}），弃用该连接并换线重试",
+                                level="Debug",
+                            )
+                            continue
+                        if (
+                            retries_left > 0
+                            and not state.started
+                            and can_replay
+                        ):
+                            retries_left -= 1
+                            skip_pool = True
+                            self.stats.retries += 1
+                            self._kick_refresh(request.host)
+                            self._log(
+                                f"{request.host} 上游中断，换线重试 "
+                                f"{attempts - retries_left}/{attempts}",
                                 level="Debug",
                             )
                             continue
@@ -1069,7 +1053,6 @@ class GhxServer:
         finally:
             if upstream is not None:
                 self._release(upstream, pool_ready)
-
     def _release(self, conn: Conn | None, pool_ready: bool = False) -> None:
         if conn is None:
             return
@@ -1078,7 +1061,6 @@ class GhxServer:
             self.pool.release((conn.host, conn.port), conn)
             return
         conn.abort()
-
     async def _send_synthetic(
         self, client: Conn, request: Request, cfg: config.DomainConfig
     ) -> None:
@@ -1097,7 +1079,6 @@ class GhxServer:
         self._log(
             f"{request.host}{request.path} 按本地规则直接应答 {status}", level="Debug"
         )
-
     async def _prepare_body(self, client: Conn, request: Request) -> bytes | None:
         kind, length = request.body_framing
         if kind == "none":
@@ -1108,7 +1089,6 @@ class GhxServer:
         if limit <= 0 or length > limit:
             return None
         return await self._read_exact_bytes(client, length)
-
     async def _read_exact_bytes(self, conn: Conn, size: int) -> bytes:
         chunks: list[bytes] = []
         left = size
@@ -1121,10 +1101,11 @@ class GhxServer:
             chunks.append(chunk)
             left -= len(chunk)
         return b"".join(chunks)
-
-    async def _open_upstream(self, host: str, scheme: str, port: int) -> Conn:
+    async def _open_upstream(
+        self, host: str, scheme: str, port: int, *, skip_pool: bool = False
+    ) -> Conn:
         port = port or (443 if scheme == "https" else 80)
-        if scheme == "https" and config.POOL:
+        if scheme == "https" and config.POOL and not skip_pool:
             pooled = self.pool.take((host, port))
             if pooled is not None:
                 pooled.host, pooled.port = host, port
@@ -1132,7 +1113,6 @@ class GhxServer:
                 self._log(f"{host} 复用闲置的上游连接", level="Debug")
                 return pooled
         return await self._open_stream(host, port, tls=scheme == "https")
-
     async def _open_stream(
         self, host: str, port: int, *, tls: bool, cfg: config.DomainConfig | None = None
     ) -> Conn:
@@ -1175,7 +1155,6 @@ class GhxServer:
                 await self._force_resolve(dial_host, port)
         self._log(f"{host} 没有可用线路（{detail}）", level="Warn")
         raise ProxyError(502, f"无法连接 {host}（{detail}）")
-
     async def _open_via_proxy(
         self,
         host: str,
@@ -1222,7 +1201,6 @@ class GhxServer:
                 with contextlib.suppress(Exception):
                     writer.close()
             raise
-
     async def _force_resolve(self, host: str, port: int) -> list[str]:
         refresh = getattr(self.resolver, "refresh", None)
         if refresh is None:
@@ -1232,7 +1210,6 @@ class GhxServer:
             return await refresh(host, port, force=True)
         except Exception:
             return []
-
     async def _race(
         self,
         host: str,
@@ -1245,14 +1222,12 @@ class GhxServer:
         errors: list[str] = []
         pending: dict[asyncio.Task, str] = {}
         next_index = 0
-
         def launch(limit: int) -> None:
             nonlocal next_index
             while next_index < len(tries) and len(pending) < limit:
                 ip = tries[next_index]
                 next_index += 1
                 pending[asyncio.create_task(self._dial(host, ip, port, tls, cfg))] = ip
-
         try:
             launch(1)
             while pending:
@@ -1305,7 +1280,6 @@ class GhxServer:
                     if isinstance(leftover, Conn):
                         with contextlib.suppress(Exception):
                             await leftover.close()
-
     async def _dial(
         self,
         host: str,
@@ -1346,7 +1320,6 @@ class GhxServer:
                 with contextlib.suppress(Exception):
                     writer.close()
             raise
-
     @staticmethod
     def _tune_socket(writer) -> None:
         sock = writer.get_extra_info("socket")
@@ -1358,21 +1331,40 @@ class GhxServer:
             size = int(config.SOCKET_BUFFER)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
-
     def _note_success(self, host: str, ip: str, latency: float | None = None) -> None:
         if not self.domain_set.match(host):
             return
         note = getattr(self.resolver, "note_success", None)
         if note is not None:
             note(host, ip, latency)
-
     def _note_failure(self, host: str, ip: str, reason: str = "") -> None:
         if not self.domain_set.match(host):
             return
         note = getattr(self.resolver, "note_failure", None)
         if note is not None:
             note(host, ip, reason, quiet=True)
-
+    def _kick_refresh(self, host: str) -> None:
+        refresh = getattr(self.resolver, "refresh", None)
+        if refresh is None or self._closing or not host:
+            return
+        host = host.lower().rstrip(".")
+        now = time.monotonic()
+        last = self._kick_stamps.get(host)
+        if last is not None and now - last < config.KICK_REFRESH_MIN_INTERVAL:
+            return
+        if len(self._kick_stamps) > 1024:
+            self._kick_stamps.clear()
+        self._kick_stamps[host] = now
+        task = asyncio.create_task(self._kick_refresh_run(host))
+        task.add_done_callback(
+            lambda done: done.exception() if not done.cancelled() else None
+        )
+    async def _kick_refresh_run(self, host: str) -> None:
+        try:
+            await self.resolver.refresh(host, force=True)
+            self._log(f"{host} 重试触发即时优选完成", level="Debug")
+        except Exception as exc:
+            self._log(f"{host} 即时优选失败：{type(exc).__name__} {exc}", level="Debug")
     @staticmethod
     def _verify_peer(tls: TlsStream, host: str, cfg: config.DomainConfig) -> None:
         with contextlib.suppress(ValueError):
@@ -1384,14 +1376,27 @@ class GhxServer:
         if certmod.verify_peer(names, host, cfg.tls_ignore_name_mismatch):
             return
         raise ProxyError(502, f"{host} 的证书与域名不符")
-
-    async def _relay_request_body(self, client: Conn, upstream: Conn, request: Request) -> None:
+    async def _relay_request_body(
+        self, client: Conn, upstream: Conn, request: Request, state: RelayState | None = None
+    ) -> None:
         kind, length = request.body_framing
+        if state is not None:
+            state.captured = bytearray()
         if kind == "chunked":
-            await self._relay_chunked(client, upstream, upload=True)
+            await self._relay_chunked(client, upstream, upload=True, state=state)
         elif kind == "length" and length:
-            await self._relay_exact(client, upstream, length, upload=True)
-
+            await self._relay_exact(client, upstream, length, upload=True, state=state)
+        if state is not None and state.captured is not None:
+            state.capture_ok = True
+    async def _probe_upstream_alive(self, upstream: Conn) -> None:
+        try:
+            chunk = await upstream.read_some(4096, config.UPSTREAM_PROBE_TIMEOUT)
+        except asyncio.TimeoutError:
+            return
+        if chunk:
+            upstream.feed(chunk)
+            return
+        raise ConnectionError("上游连接已失效")
     async def _relay_response(
         self, client: Conn, upstream: Conn, request: Request, state: RelayState
     ) -> tuple[Response | None, bool]:
@@ -1430,25 +1435,39 @@ class GhxServer:
             return response, keep_alive
         await self._relay_eof(upstream, client)
         return response, False
-
-    async def _relay_exact(self, src: Conn, dst: Conn, size: int, *, upload: bool) -> None:
+    async def _relay_exact(
+        self, src: Conn, dst: Conn, size: int, *, upload: bool, state: RelayState | None = None
+    ) -> None:
         left = size
         while left > 0:
             chunk = await src.read_some(min(left, config.BUF_SIZE), config.CLIENT_IDLE_TIMEOUT)
             if not chunk:
                 raise ConnectionError("对端提前关闭")
             left -= len(chunk)
+            if state is not None:
+                state.body_read += len(chunk)
+                if state.captured is not None:
+                    state.captured += chunk
+                    if len(state.captured) > config.STREAM_REPLAY_MAX:
+                        state.captured = None
             self._count(len(chunk), upload)
             await dst.write(chunk, flush=False)
             if dst.buffered >= config.WRITE_BATCH:
                 await dst.flush()
         await dst.flush()
-
-    async def _relay_chunked(self, src: Conn, dst: Conn, *, upload: bool) -> None:
+    async def _relay_chunked(
+        self, src: Conn, dst: Conn, *, upload: bool, state: RelayState | None = None
+    ) -> None:
         while True:
             line = await src.read_until(CRLF, 4096, config.CLIENT_IDLE_TIMEOUT)
             if not line.endswith(CRLF):
                 raise ConnectionError("分块长度不完整")
+            if state is not None:
+                state.body_read += len(line)
+                if state.captured is not None:
+                    state.captured += line
+                    if len(state.captured) > config.STREAM_REPLAY_MAX:
+                        state.captured = None
             self._count(len(line), upload)
             await dst.write(line)
             try:
@@ -1458,12 +1477,17 @@ class GhxServer:
             if size == 0:
                 while True:
                     trailer = await src.read_until(CRLF, config.MAX_HEADER, config.CLIENT_IDLE_TIMEOUT)
+                    if state is not None:
+                        state.body_read += len(trailer)
+                        if state.captured is not None:
+                            state.captured += trailer
+                            if len(state.captured) > config.STREAM_REPLAY_MAX:
+                                state.captured = None
                     self._count(len(trailer), upload)
                     await dst.write(trailer)
                     if trailer == CRLF:
                         return
-            await self._relay_exact(src, dst, size + 2, upload=upload)
-
+            await self._relay_exact(src, dst, size + 2, upload=upload, state=state)
     async def _relay_eof(self, src: Conn, dst: Conn) -> None:
         while True:
             chunk = await src.read_some(config.BUF_SIZE, config.CLIENT_IDLE_TIMEOUT)
@@ -1474,13 +1498,11 @@ class GhxServer:
             await dst.write(chunk, flush=False)
             if dst.buffered >= config.WRITE_BATCH:
                 await dst.flush()
-
     def _count(self, size: int, upload: bool) -> None:
         if upload:
             self.stats.bytes_up += size
         else:
             self.stats.bytes_down += size
-
     async def _tunnel(self, client: Conn, host: str, port: int) -> None:
         if not self.domain_set.match(host) and not self.allow_passthrough:
             await client.write(_error_response(403, f"{host} 不在加速范围内"))
@@ -1499,7 +1521,6 @@ class GhxServer:
         finally:
             await upstream.close()
             self._conns.discard(upstream)
-
     async def _raw_reverse(self, reader, writer, host: str, port: int) -> None:
         client = self._track(Conn(reader, writer))
         upstream: Conn | None = None
@@ -1520,9 +1541,7 @@ class GhxServer:
             if upstream is not None:
                 await upstream.close()
                 self._conns.discard(upstream)
-
     async def _pump(self, left: Conn, right: Conn) -> None:
-
         async def move(src: Conn, dst: Conn, upload: bool) -> None:
             broken = False
             try:
@@ -1548,7 +1567,6 @@ class GhxServer:
             move(right, left, False),
             return_exceptions=True,
         )
-
     def pac_text(self) -> str:
         proxy = f"PROXY 127.0.0.1:{self.ports.get('proxy', config.PROXY_PORT_BASE)}"
         rules = [
@@ -1565,7 +1583,6 @@ class GhxServer:
                 "",
             ]
         )
-
     async def _serve_pac(self, conn: Conn) -> None:
         body = self.pac_text().encode("utf-8")
         head = (
@@ -1576,8 +1593,6 @@ class GhxServer:
             "Connection: close\r\n\r\n"
         ).encode("latin-1")
         await conn.write(head + body)
-
-
 def upgrade_to_https(request: "Request", domain_set: config.DomainSet) -> bool:
     if not config.HTTP_TO_HTTPS:
         return False
@@ -1586,20 +1601,14 @@ def upgrade_to_https(request: "Request", domain_set: config.DomainSet) -> bool:
     request.scheme = "https"
     request.port = config.HTTPS_PORT_BASE
     return True
-
-
 def response_keep_alive(response: Response | None) -> bool:
     return bool(response is not None and response.keep_alive)
-
-
 def _is_pac_request(target: str) -> bool:
     path = target
     if "://" in target:
         with contextlib.suppress(ValueError):
             path = urlsplit(target).path
     return path.split("?")[0].rstrip("/").endswith("proxy.pac")
-
-
 def _split_authority(target: str, default_port: int) -> tuple[str, int]:
     target = target.strip()
     if not target:

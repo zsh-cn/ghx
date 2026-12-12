@@ -40,10 +40,7 @@ APP_VERSION = f"v{config.VERSION.lstrip('v')}"
 REPO_URL = "https://github.com/zsh-cn/ghx"
 REPO_PREFIX = "GitHub:"
 STOP_WATCHDOG_MS = 12000
-
-
 class GhxApp(tk.Tk):
-
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
@@ -97,7 +94,6 @@ class GhxApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._setup_tray()
         self._lock_geometry()
-
     def _apply_scaling(self) -> float:
         try:
             dpi = float(self.winfo_fpixels("1i"))
@@ -108,7 +104,6 @@ class GhxApp(tk.Tk):
         with contextlib.suppress(tk.TclError):
             self.tk.call("tk", "scaling", dpi / 72.0)
         return max(1.0, min(dpi / 96.0, 3.0))
-
     def _lock_geometry(self) -> None:
         with contextlib.suppress(tk.TclError):
             self.resizable(False, False)
@@ -117,7 +112,6 @@ class GhxApp(tk.Tk):
         self._apply_dark_titlebar(self._dark)
         if self._dark:
             self.after(180, self._remap_titlebar)
-
     def _fit_window(self) -> None:
         self.update_idletasks()
         width = max(int(round(480 * self._ui_scale)), self.winfo_reqwidth())
@@ -126,7 +120,6 @@ class GhxApp(tk.Tk):
             self.maxsize(width, height)
             self.minsize(width, height)
             self.geometry(f"{width}x{height}")
-
     def _apply_dark_titlebar(self, dark: bool, remap: bool = False) -> None:
         if sys.platform != "win32":
             return
@@ -158,10 +151,8 @@ class GhxApp(tk.Tk):
                 )
         except Exception:
             pass
-
     def _remap_titlebar(self) -> None:
         self._apply_dark_titlebar(self._dark, remap=True)
-
     def _watch_theme(self) -> None:
         if self._native:
             return
@@ -176,7 +167,6 @@ class GhxApp(tk.Tk):
         self._setup_style()
         self._repaint_theme()
         self._apply_dark_titlebar(dark, remap=True)
-
     def _repaint_theme(self) -> None:
         with contextlib.suppress(tk.TclError):
             self.configure(background=self._palette["bg"])
@@ -187,14 +177,12 @@ class GhxApp(tk.Tk):
         self._set_boost_state(self._boost_state)
         if self._notice_args is not None and self._banner_visible:
             self._show_notice(*self._notice_args)
-
     def _system_bg(self) -> str:
         try:
             value = str(self.cget("background"))
         except tk.TclError:
             return LIGHT_THEME["bg"]
         return value or LIGHT_THEME["bg"]
-
     def _pick_theme(self, style: ttk.Style) -> tuple[str, bool]:
         try:
             available = set(style.theme_names())
@@ -204,7 +192,6 @@ class GhxApp(tk.Tk):
             if name in available:
                 return name, True
         return ("clam" if "clam" in available else "", False)
-
     def _native_palette(self) -> dict:
         palette = dict(theme_of(False))
         bg = self._system_bg()
@@ -212,7 +199,6 @@ class GhxApp(tk.Tk):
         palette["card"] = bg
         palette["border"] = "#b3b8bf"
         return palette
-
     def _setup_style(self) -> None:
         style = ttk.Style(self)
         theme, native = self._pick_theme(style)
@@ -300,7 +286,6 @@ class GhxApp(tk.Tk):
             font=(family, 10, "underline"),
         )
         style.configure("TSeparator", background=palette["border"])
-
     def _setup_tray(self) -> None:
         tray = Tray(
             post=self._post_tray_action,
@@ -313,7 +298,6 @@ class GhxApp(tk.Tk):
         if not tray.available:
             return
         self._sync_tray()
-
     def _toggle_autostart(self) -> None:
         target = not self._autostart
         if not syscfg.autostart_supported():
@@ -331,12 +315,10 @@ class GhxApp(tk.Tk):
             return
         self._autostart = syscfg.autostart_enabled()
         self._sync_autostart_var()
-
     def _sync_autostart_var(self) -> None:
         var = getattr(self, "_autostart_var", None)
         if var is not None:
             var.set(self._autostart)
-
     def _apply_window_icon(self) -> None:
         if sys.platform != "win32":
             return
@@ -344,10 +326,8 @@ class GhxApp(tk.Tk):
         with contextlib.suppress(tk.TclError):
             self.iconbitmap(path)
         set_window_icon(self, path)
-
     def _post_tray_action(self, action) -> None:
         self.bus.put(("tray", action))
-
     def _sync_tray(self) -> None:
         tray = getattr(self, "_tray", None)
         if tray is None or not tray.available:
@@ -365,14 +345,12 @@ class GhxApp(tk.Tk):
             toggle_enabled=enabled,
             icon=icon,
         )
-
     def _on_close(self) -> None:
         tray = self._tray
         if tray is None or not tray.available:
             self._shutdown_app()
             return
         self._hide_to_tray()
-
     def _hide_to_tray(self) -> None:
         if self._tray_hidden:
             return
@@ -389,7 +367,6 @@ class GhxApp(tk.Tk):
                 "GHX 已收进托盘",
                 "加速仍在后台运行，单击托盘图标可重新打开；要退出请用托盘菜单里的「退出」。",
             )
-
     def _restore_window(self) -> None:
         self._tray_hidden = False
         with contextlib.suppress(tk.TclError):
@@ -400,12 +377,10 @@ class GhxApp(tk.Tk):
         if not raise_window(self):
             self.lift()
             self.focus_force()
-
     def _quit_from_tray(self) -> None:
         if self._tray_hidden:
             self._restore_window()
         self.after(60, self._shutdown_app)
-
     def _shutdown_app(self) -> None:
         if self.engine and self.engine.is_alive():
             if not messagebox.askokcancel("退出", "加速仍在运行，退出会停止加速。继续？"):
@@ -415,22 +390,18 @@ class GhxApp(tk.Tk):
         self._settle_usage()
         self.shutdown()
         self.destroy()
-
     def shutdown(self) -> None:
         tray = self._tray
         if tray is not None:
             tray.close()
-
     def _build_menubar(self) -> None:
         menubar = tk.Menu(self)
-
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="打开日志", command=self._open_log)
         file_menu.add_command(label="打开配置目录", command=self._open_config_dir)
         file_menu.add_separator()
         file_menu.add_command(label="退出", command=self._shutdown_app)
         menubar.add_cascade(label="文件", menu=file_menu)
-
         advanced = tk.Menu(menubar, tearoff=0)
         advanced.add_command(label="加速项目…", command=self._open_projects)
         advanced.add_command(label="加速设置…", command=self._open_settings)
@@ -446,19 +417,16 @@ class GhxApp(tk.Tk):
         advanced.add_separator()
         advanced.add_command(label="恢复默认设置", command=self._reset_settings)
         menubar.add_cascade(label="高级", menu=advanced)
-
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="关于", command=self._show_about)
         menubar.add_cascade(label="帮助", menu=help_menu)
         self.configure(menu=menubar)
         self._menubar = menubar
         self._advanced_menu = advanced
-
     def _build_header(self) -> None:
         bar = ttk.Frame(self, padding=(16, 12, 16, 8))
         bar.pack(fill="x")
         ttk.Label(bar, text="GitHub 加速器", style="Title.TLabel").pack(side="left")
-
     def _build_banner(self) -> None:
         bg, fg, border = self._palette["notice"]["warn"]
         self._banner = tk.Frame(
@@ -496,7 +464,6 @@ class GhxApp(tk.Tk):
         self._banner_copy.bind("<space>", self._copy_notice)
         self._notice_detail = ""
         self._banner_visible = False
-
     def _show_notice(
         self, kind: str, title: str, text: str = "", detail: str = ""
     ) -> None:
@@ -522,7 +489,6 @@ class GhxApp(tk.Tk):
             self._fit_window()
         else:
             self._fit_window()
-
     def _copy_notice(self, _event: tk.Event | None = None) -> None:
         text = self._notice_detail.strip()
         if not text:
@@ -533,14 +499,12 @@ class GhxApp(tk.Tk):
             self.update_idletasks()
         self._banner_copy.configure(text="已复制")
         self.after(1200, lambda: self._banner_copy.configure(text="复制详情"))
-
     def _hide_banner(self) -> None:
         if not self._banner_visible:
             return
         self._banner_visible = False
         self._banner.pack_forget()
         self._fit_window()
-
     def _build_body(self) -> None:
         body = ttk.Frame(self, padding=(16, 0, 16, 14))
         body.pack(fill="both", expand=True)
@@ -548,7 +512,6 @@ class GhxApp(tk.Tk):
         self._build_footer(body)
         self._build_usage(body)
         self._build_boost(body)
-
     def _build_footer(self, parent: ttk.Frame) -> None:
         footer = ttk.Frame(parent)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
@@ -572,18 +535,15 @@ class GhxApp(tk.Tk):
         self._version_label = ttk.Label(footer, text=APP_VERSION, style="Version.TLabel")
         self._version_label.pack(side="top", anchor="w", pady=(2, 0))
         self._refresh_mode_label()
-
     def _refresh_mode_label(self) -> None:
         label = getattr(self, "_version_label", None)
         if label is None:
             return
         mode = MODE_TEXT.get(self._mode, "")
         label.configure(text=f"{APP_VERSION} · {mode}" if mode else APP_VERSION)
-
     def _open_repo(self, _event: tk.Event | None = None) -> None:
         with contextlib.suppress(Exception):
             webbrowser.open(REPO_URL)
-
     def _open_log(self) -> None:
         if logfile.open_in_shell():
             return
@@ -592,7 +552,6 @@ class GhxApp(tk.Tk):
             "打不开日志",
             f"可以手动打开这个文件：\n{logfile.LOG_PATH}",
         )
-
     def _open_config_dir(self) -> None:
         target = config.HOME_DIR
         try:
@@ -604,25 +563,19 @@ class GhxApp(tk.Tk):
             self._alert(
                 messagebox.showwarning, "打不开目录", f"配置目录：\n{target}"
             )
-
     def _open_projects(self) -> None:
         dialogs.open_projects(self)
-
     def _open_tools(self) -> None:
         dialogs.open_tools(self)
-
     def _open_settings(self) -> None:
         dialogs.open_settings(self)
-
     def _open_status(self) -> None:
         dialogs.open_status(self)
-
     def _save_settings(self) -> None:
         if not settings_mod.save(self.settings):
             logfile.warn("设置没能写入 settings.json", category="Settings")
         self.settings.apply()
         self._sync_tray()
-
     def _after_mode_change(self, old_mode: str) -> None:
         if old_mode == self.settings.mode:
             return
@@ -658,7 +611,6 @@ class GhxApp(tk.Tk):
             self._show_notice(
                 "info", f"加速模式已设为{label}", "下次启动加速时生效。"
             )
-
     def _reset_settings(self) -> None:
         if not messagebox.askokcancel(
             "恢复默认设置",
@@ -672,7 +624,6 @@ class GhxApp(tk.Tk):
         self._show_notice(
             "info", "加速设置已恢复默认", "正在运行的加速会在下次启动时按默认设置运行。"
         )
-
     def _show_about(self) -> None:
         messagebox.showinfo(
             "关于",
@@ -680,11 +631,9 @@ class GhxApp(tk.Tk):
             f"GitHub 访问加速工具，完全在本机工作。\n\n{REPO_URL}",
             parent=self,
         )
-
     def _auto_accelerate(self) -> None:
         if self.engine is None or not self.engine.is_alive():
             self._start_boost()
-
     def _dialog(self, title: str, width: int, height: int) -> tk.Toplevel:
         dialog = tk.Toplevel(self)
         dialog.title(title)
@@ -693,7 +642,6 @@ class GhxApp(tk.Tk):
         dialog.transient(self)
         dialog.grab_set()
         return dialog
-
     def _place_dialog(
         self, dialog: tk.Toplevel, width: int, height: int,
         *, max_height: int | None = None,
@@ -707,7 +655,6 @@ class GhxApp(tk.Tk):
         y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
         with contextlib.suppress(tk.TclError):
             dialog.geometry(f"{w}x{h}+{x}+{y}")
-
     def _build_boost(self, parent: ttk.Frame) -> None:
         bg = self._palette["bg"]
         scale = self._ui_scale
@@ -759,7 +706,6 @@ class GhxApp(tk.Tk):
         canvas.bind("<FocusIn>", lambda _event: self._set_boost_focus(True))
         canvas.bind("<FocusOut>", lambda _event: self._set_boost_focus(False))
         self._set_boost_state("idle")
-
     def _set_boost_state(self, state: str) -> None:
         changed = state != self._boost_state
         if changed:
@@ -786,7 +732,6 @@ class GhxApp(tk.Tk):
                 self._stop_spin()
         if changed:
             self._sync_tray()
-
     def _update_focus_ring(self) -> None:
         canvas = getattr(self, "boost_canvas", None)
         ring = getattr(self, "_focus_id", None)
@@ -796,15 +741,12 @@ class GhxApp(tk.Tk):
             ring, state="normal" if self._has_focus else "hidden",
             outline=self._palette["focus"],
         )
-
     def _set_boost_focus(self, focused: bool) -> None:
         self._has_focus = focused
         self._update_focus_ring()
-
     def _on_boost_key(self, _event: tk.Event) -> str:
         self._toggle_boost()
         return "break"
-
     def _update_progress_arc(self) -> None:
         canvas = getattr(self, "boost_canvas", None)
         arc = getattr(self, "_arc_id", None)
@@ -824,7 +766,6 @@ class GhxApp(tk.Tk):
             self._draw_spin_frame()
             return
         canvas.itemconfigure(arc, state="hidden", extent=0)
-
     def _draw_spin_frame(self) -> None:
         canvas = getattr(self, "boost_canvas", None)
         arc = getattr(self, "_arc_id", None)
@@ -837,13 +778,11 @@ class GhxApp(tk.Tk):
             extent=-96,
             outline=self._palette["spinner"],
         )
-
     def _start_spin(self) -> None:
         if self._spin_job is not None:
             return
         self._spin_angle = 90.0
         self._spin_tick()
-
     def _spin_tick(self) -> None:
         self._spin_job = None
         if self._boost_state != "stopping":
@@ -852,19 +791,16 @@ class GhxApp(tk.Tk):
         self._spin_angle = (self._spin_angle + 26) % 360
         with contextlib.suppress(tk.TclError):
             self._spin_job = self.after(60, self._spin_tick)
-
     def _stop_spin(self) -> None:
         if self._spin_job is not None:
             with contextlib.suppress(tk.TclError):
                 self.after_cancel(self._spin_job)
             self._spin_job = None
-
     def _set_sub_text(self, text: str) -> None:
         self._sub_text = text
         canvas = getattr(self, "boost_canvas", None)
         if canvas is not None:
             canvas.itemconfigure(self._sub_id, text=text)
-
     def _toggle_boost(self) -> None:
         if self._boost_state in LOCKED_STATES:
             return
@@ -872,25 +808,21 @@ class GhxApp(tk.Tk):
             self._stop_boost()
         else:
             self._start_boost()
-
     def _on_boost_click(self, event: tk.Event) -> None:
         if (event.x - self._cx) ** 2 + (event.y - self._cy) ** 2 > self._disc_r ** 2:
             return
         with contextlib.suppress(tk.TclError):
             self.boost_canvas.focus_set()
         self._toggle_boost()
-
     def _on_boost_motion(self, event: tk.Event) -> None:
         inside = (event.x - self._cx) ** 2 + (event.y - self._cy) ** 2 <= self._disc_r ** 2
         if inside != self._boost_hover:
             self._boost_hover = inside
             self._set_boost_state(self._boost_state)
-
     def _on_boost_leave(self, _event: tk.Event) -> None:
         if self._boost_hover:
             self._boost_hover = False
             self._set_boost_state(self._boost_state)
-
     def _start_boost(self) -> None:
         if not syscfg.supported():
             self._alert(
@@ -915,7 +847,6 @@ class GhxApp(tk.Tk):
         self._refresh_usage()
         self.engine = Engine(self.bus)
         self.engine.start()
-
     def _stop_boost(self) -> None:
         self._set_boost_state("stopping")
         engine = self.engine
@@ -925,7 +856,6 @@ class GhxApp(tk.Tk):
         else:
             self.engine = None
             self._set_boost_state("idle")
-
     def _stop_watchdog(self) -> None:
         if self._boost_state != "stopping":
             return
@@ -942,7 +872,6 @@ class GhxApp(tk.Tk):
         if self._restart_wanted:
             self._restart_wanted = False
             self.after(400, self._start_boost)
-
     def _alert(self, show, title: str, message: str) -> None:
         tray = self._tray
         hidden = self._tray_hidden or self.wm_state() == "iconic"
@@ -950,7 +879,6 @@ class GhxApp(tk.Tk):
             tray.notify(title, message)
             return
         show(title, message)
-
     def _check_stale(self) -> None:
         if not syscfg.supported():
             return
@@ -964,7 +892,6 @@ class GhxApp(tk.Tk):
                 "上次异常退出，系统设置已自动还原",
                 "之前停在加速状态，可能导致浏览器打不开网页。",
             )
-
     def _build_usage(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="用量信息", style="Card.TLabelframe")
         box.pack(side="bottom", fill="x")
@@ -1006,7 +933,6 @@ class GhxApp(tk.Tk):
             )
             self._total_vars[key] = var
         self._refresh_usage()
-
     def _on_notice(self, payload) -> None:
         kind, detail, uid = payload
         if self.engine is not None and uid != self.engine.uid:
@@ -1106,7 +1032,6 @@ class GhxApp(tk.Tk):
                     "需要完整覆盖时：高级 → 加速模式 → DNS 拦截（或 PAC 模式）。"
                 ),
             )
-
     def _on_mode(self, payload) -> None:
         mode, uid = payload
         if self.engine is not None and uid != self.engine.uid:
@@ -1114,7 +1039,6 @@ class GhxApp(tk.Tk):
         self._mode = mode if mode in MODE_TEXT else ""
         self._refresh_mode_label()
         self._sync_tray()
-
     def _on_proxy_state(self, payload) -> None:
         state, detail, uid = payload
         if self.engine is not None and uid != self.engine.uid:
@@ -1153,7 +1077,6 @@ class GhxApp(tk.Tk):
             if self._restart_wanted:
                 self._restart_wanted = False
                 self.after(220, self._start_boost)
-
     def _on_warmup(self, payload) -> None:
         done, total, uid = payload
         if self.engine is None or uid != self.engine.uid:
@@ -1163,7 +1086,6 @@ class GhxApp(tk.Tk):
         self._warmup_done, self._warmup_total = done, total
         self._set_sub_text(f"优选 {done}/{total}")
         self._update_progress_arc()
-
     def _refresh_usage(self) -> None:
         if not self.usage_vars:
             return
@@ -1174,7 +1096,6 @@ class GhxApp(tk.Tk):
             self._total_vars["requests"].set(f"{self.usage.requests:,}")
             self._total_vars["traffic"].set(format_bytes(self.usage.total_bytes))
             self._total_vars["duration"].set(format_duration(self.usage.seconds))
-
     def _track_usage(self, server) -> None:
         stats = server.stats
         if server is not self._usage_server:
@@ -1193,14 +1114,12 @@ class GhxApp(tk.Tk):
         self._session_requests += delta[0]
         self._session_bytes += delta[1] + delta[2]
         self._refresh_usage()
-
     def _settle_usage(self) -> None:
         server = self.engine.server if self.engine is not None else None
         if server is not None:
             self._track_usage(server)
         self._credit_duration()
         self.usage.save(force=True)
-
     def _credit_duration(self) -> None:
         delta = self._uptime - self._duration_mark
         if delta < 1.0:
@@ -1208,12 +1127,10 @@ class GhxApp(tk.Tk):
         self._duration_mark = self._uptime
         self.usage.add_duration(delta)
         self._refresh_usage()
-
     def _notify_tray(self, title: str, message: str) -> None:
         tray = self._tray
         if tray is not None and tray.available:
             tray.notify(title, message)
-
     def _drain(self) -> None:
         busy = False
         try:
@@ -1236,7 +1153,6 @@ class GhxApp(tk.Tk):
         except queue.Empty:
             pass
         self.after(80 if busy else 250, self._drain)
-
     def _tick(self) -> None:
         server = self.engine.server if self.engine else None
         if server is not None:
@@ -1247,7 +1163,6 @@ class GhxApp(tk.Tk):
             self._theme_beats = 0
             self._watch_theme()
         self.after(1000, self._tick)
-
     def _tick_uptime(self) -> None:
         if self._boost_state == "running" and self._started_at is not None:
             self._uptime = time.monotonic() - self._started_at
@@ -1255,8 +1170,6 @@ class GhxApp(tk.Tk):
         var = self.usage_vars.get("uptime")
         if var is not None:
             var.set(format_duration(self._uptime))
-
-
 def main() -> int:
     enable_dpi_awareness()
     selftest = "--selftest" in sys.argv
@@ -1275,7 +1188,5 @@ def main() -> int:
     if selftest:
         print("GUI SELFTEST OK")
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

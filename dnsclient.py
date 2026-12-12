@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import asyncio
 import contextlib
 import ipaddress
@@ -10,9 +9,7 @@ import ssl
 import struct
 import time
 from urllib.parse import urlsplit
-
 import config
-
 DOH_SERVERS: tuple[tuple[str, str], ...] = (
     ("doh.pub", "https://doh.pub/dns-query"),
     ("alidns", "https://dns.alidns.com/dns-query"),
@@ -41,7 +38,6 @@ _NAME_BY_ENDPOINT.update(
         "https://cloudflare-dns.com/resolve": "cloudflare",
     }
 )
-
 BOOTSTRAP: dict[str, tuple[str, ...]] = {
     "doh.pub": ("1.12.12.12", "120.53.53.53"),
     "dns.alidns.com": ("223.5.5.5", "223.6.6.6"),
@@ -49,11 +45,8 @@ BOOTSTRAP: dict[str, tuple[str, ...]] = {
     "cloudflare-dns.com": ("1.1.1.1", "1.0.0.1"),
     "doh.360.cn": ("101.226.4.6",),
 }
-
 _DOH_CTX: ssl.SSLContext | None = None
 _DOH_KEEPALIVE = 55.0
-
-
 def _doh_context() -> ssl.SSLContext:
     global _DOH_CTX
     if _DOH_CTX is None:
@@ -62,20 +55,14 @@ def _doh_context() -> ssl.SSLContext:
             ctx.set_alpn_protocols(["http/1.1"])
         _DOH_CTX = ctx
     return _DOH_CTX
-
-
 class DnsError(RuntimeError):
     pass
-
-
 def is_public_ipv4(ip: str) -> bool:
     try:
         addr = ipaddress.IPv4Address(ip)
     except ValueError:
         return False
     return bool(addr.is_global) and not addr.is_multicast and not addr.is_link_local
-
-
 def is_public_ipv6(ip: str) -> bool:
     try:
         addr = ipaddress.IPv6Address(ip)
@@ -88,12 +75,8 @@ def is_public_ipv6(ip: str) -> bool:
         and not addr.is_loopback
         and not addr.ipv4_mapped
     )
-
-
 def is_queryable(ip: str) -> bool:
     return is_public_ipv4(ip) or is_public_ipv6(ip)
-
-
 def _build_query(domain: str, qtype: int = _QUERY_TYPE_A) -> tuple[int, bytes]:
     tid = secrets.randbits(16)
     labels = []
@@ -108,8 +91,6 @@ def _build_query(domain: str, qtype: int = _QUERY_TYPE_A) -> tuple[int, bytes]:
     question = b"".join(labels) + b"\x00" + struct.pack(">HH", qtype, 1)
     header = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
     return tid, header + question
-
-
 def _skip_name(data: bytes, pos: int) -> tuple[str, int]:
     labels: list[str] = []
     end: int | None = None
@@ -139,8 +120,6 @@ def _skip_name(data: bytes, pos: int) -> tuple[str, int]:
         labels.append(data[pos + 1 : pos + 1 + length].decode("ascii", "replace"))
         pos += 1 + length
     return ".".join(labels), end if end is not None else pos
-
-
 def _parse_response(
     data: bytes, tid: int, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float, bool]:
@@ -182,8 +161,6 @@ def _parse_response(
                     ttl = min(ttl, float(record_ttl or config.DNS_TTL_MIN))
         pos += length
     return addresses, ttl, truncated
-
-
 def _parse_json(payload: dict, qtype: int = _QUERY_TYPE_A) -> tuple[list[str], float]:
     status = payload.get("Status", payload.get("status", 0))
     if status not in (0, None):
@@ -206,8 +183,6 @@ def _parse_json(payload: dict, qtype: int = _QUERY_TYPE_A) -> tuple[list[str], f
         except (TypeError, ValueError):
             pass
     return addresses, ttl
-
-
 async def _read_head(reader: asyncio.StreamReader, limit: int = 16 * 1024) -> tuple[int, dict[str, str]]:
     head = await reader.readuntil(b"\r\n\r\n")
     if len(head) > limit:
@@ -223,12 +198,8 @@ async def _read_head(reader: asyncio.StreamReader, limit: int = 16 * 1024) -> tu
         name, _, value = line.partition(":")
         headers[name.strip().lower()] = value.strip()
     return int(parts[1]), headers
-
-
 class _DohClient:
-
     __slots__ = ("endpoint", "host", "port", "path", "secure", "reader", "writer", "at", "lock")
-
     def __init__(self, endpoint: str) -> None:
         parsed = urlsplit(endpoint)
         self.endpoint = endpoint
@@ -242,7 +213,6 @@ class _DohClient:
         self.writer: asyncio.StreamWriter | None = None
         self.at = 0.0
         self.lock = asyncio.Lock()
-
     def alive(self) -> bool:
         writer = self.writer
         if writer is None or writer.is_closing():
@@ -250,7 +220,6 @@ class _DohClient:
         if time.monotonic() - self.at > _DOH_KEEPALIVE:
             return False
         return self.reader is not None
-
     def close(self) -> None:
         writer = self.writer
         self.writer = None
@@ -258,7 +227,6 @@ class _DohClient:
         if writer is not None:
             with contextlib.suppress(Exception):
                 writer.close()
-
     async def _connect(self, timeout: float) -> None:
         self.close()
         addresses: list[str | None] = list(BOOTSTRAP.get(self.host, ()))
@@ -288,7 +256,6 @@ class _DohClient:
             self.at = time.monotonic()
             return
         raise DnsError(f"{self.host}: {error}")
-
     async def _post(self, path: str, body: bytes, content_type: str, timeout: float) -> bytes:
         if not self.alive():
             await self._connect(timeout)
@@ -317,7 +284,6 @@ class _DohClient:
             self.close()
         self.at = time.monotonic()
         return data
-
     async def wire(self, query: bytes, timeout: float) -> bytes:
         async with self.lock:
             try:
@@ -329,7 +295,6 @@ class _DohClient:
                 return await self._post(
                     self.path, query, "application/dns-message", timeout
                 )
-
     async def _json(self, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A) -> bytes:
         separator = "&" if "?" in self.path else "?"
         record = "AAAA" if qtype == _QUERY_TYPE_AAAA else "A"
@@ -357,7 +322,6 @@ class _DohClient:
             self.close()
         self.at = time.monotonic()
         return data
-
     async def json(self, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A) -> bytes:
         async with self.lock:
             try:
@@ -365,8 +329,6 @@ class _DohClient:
             except (DnsError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
                 self.close()
                 return await self._json(domain, timeout, qtype)
-
-
 async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
     out = bytearray()
     while True:
@@ -382,8 +344,6 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
                     return bytes(out)
         out += await reader.readexactly(size)
         await reader.readexactly(2)
-
-
 async def _udp_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
@@ -415,8 +375,6 @@ async def _udp_query(
         raise asyncio.TimeoutError(f"{server} 无响应")
     finally:
         sock.close()
-
-
 async def _tcp_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
@@ -434,8 +392,6 @@ async def _tcp_query(
             writer.close()
     addresses, ttl, _truncated = _parse_response(data, tid, qtype)
     return addresses, ttl
-
-
 async def _plain_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
@@ -443,8 +399,6 @@ async def _plain_query(
         return await _udp_query(server, domain, timeout, qtype)
     except (OSError, DnsError):
         return await _tcp_query(server, domain, timeout, qtype)
-
-
 async def _system_query(
     domain: str, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
@@ -461,10 +415,7 @@ async def _system_query(
     else:
         addresses = [info[4][0] for info in infos if is_public_ipv4(info[4][0])]
     return addresses, config.DNS_TTL_MIN * 2
-
-
 class DnsClient:
-
     def __init__(self, timeout: float = config.DNS_RESOLVE_TIMEOUT) -> None:
         self.timeout = timeout
         self._lookups: dict[tuple[str, str, int], tuple[list[str], float]] = {}
@@ -473,7 +424,6 @@ class DnsClient:
         self._locks: dict[tuple[str, str, int], asyncio.Lock] = {}
         self._generation: tuple | None = None
         self._doh: dict[str, _DohClient] = {}
-
     def _current_servers(self) -> list[tuple[str, str]]:
         entries = tuple(config.DNS_SERVERS or ())
         generation = (entries, bool(config.DNS_FALLBACK_SYSTEM))
@@ -496,7 +446,6 @@ class DnsClient:
         if not servers:
             servers.append((SYSTEM_SERVER, SYSTEM_SERVER))
         return servers
-
     def _available(self, server: str) -> bool:
         hit = self._state.get(server)
         if hit is None:
@@ -507,7 +456,6 @@ class DnsClient:
             self._strikes.pop(server, None)
             return True
         return ok
-
     def _mark(self, server: str, ok: bool) -> None:
         now = time.monotonic()
         if ok:
@@ -521,25 +469,21 @@ class DnsClient:
             config.STATE_TTL_BAD * (2 ** (strikes - 1)) / 2,
         )
         self._state[server] = (False, now + cooldown)
-
     def servers(self) -> list[str]:
         return [name for name, _ in DOH_SERVERS] + [name for name, _ in PLAIN_SERVERS] + [
             SYSTEM_SERVER
         ]
-
     def invalidate(self, domain: str) -> None:
         domain = (domain or "").strip().lower().rstrip(".")
         if not domain:
             return
         for key in [k for k in self._lookups if k[1] == domain]:
             self._lookups.pop(key, None)
-
     def close(self) -> None:
         for client in list(self._doh.values()):
             with contextlib.suppress(Exception):
                 client.close()
         self._doh.clear()
-
     async def _lookup(
         self, name: str, endpoint: str, domain: str, qtype: int = _QUERY_TYPE_A
     ) -> list[str]:
@@ -582,7 +526,6 @@ class DnsClient:
                 for item in [k for k, lock in self._locks.items() if not lock.locked()]:
                     self._locks.pop(item, None)
             return addresses
-
     async def _doh_query(
         self, endpoint: str, domain: str, qtype: int = _QUERY_TYPE_A
     ) -> tuple[list[str], float]:
@@ -600,7 +543,6 @@ class DnsClient:
                 payload = json.loads(raw.decode("utf-8", "replace"))
                 return _parse_json(payload, qtype)
             raise wire_error
-
     async def _collect(
         self,
         targets: list[tuple[str, str]],
@@ -643,7 +585,6 @@ class DnsClient:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         return list(seen)
-
     async def resolve(self, domain: str, qtype: int = _QUERY_TYPE_A) -> list[str]:
         domain = (domain or "").strip().lower().rstrip(".")
         if not domain:
@@ -662,19 +603,15 @@ class DnsClient:
                 [(SYSTEM_SERVER, SYSTEM_SERVER)], domain, qtype
             )
         return addresses
-
     async def resolve6(self, domain: str) -> list[str]:
         return await self.resolve(domain, _QUERY_TYPE_AAAA)
-
     async def ipv6_supported(self, probe: str = "dns.google") -> bool:
         try:
             return bool(await asyncio.wait_for(self.resolve6(probe), self.timeout))
         except (asyncio.TimeoutError, DnsError, OSError):
             return False
-
     async def check_servers(self, domain: str = "github.com") -> list[tuple[str, bool]]:
         servers = self._current_servers()
-
         async def one(name: str, endpoint: str) -> tuple[str, bool]:
             try:
                 addresses = await asyncio.wait_for(
@@ -683,5 +620,4 @@ class DnsClient:
                 return name, bool(addresses)
             except (asyncio.TimeoutError, DnsError, OSError):
                 return name, False
-
         return list(await asyncio.gather(*(one(n, e) for n, e in servers)))

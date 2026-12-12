@@ -8,22 +8,16 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.0.1"
-
-
+VERSION = "2.0.2"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
-
-
 def _state_home() -> Path:
     override = os.environ.get("GHX_HOME")
     if override:
         return Path(override).expanduser().resolve()
     return app_dir()
-
-
 HOME_DIR = _state_home()
 USAGE_FILE = HOME_DIR / "usage.json"
 ENDPOINTS_FILE = HOME_DIR / "endpoints.json"
@@ -92,7 +86,12 @@ DNS_CHECK = True
 MODE = "auto"
 LOG_LEVEL = "Info"
 LOG_MAX_BYTES = 1024 * 1024
-RETRY_ATTEMPTS = 2
+RETRY_ATTEMPTS = 3
+RETRY_POOL_FREE = 2
+RETRY_NON_IDEMPOTENT_POOL = True
+STREAM_REPLAY_MAX = 8 * 1024 * 1024
+UPSTREAM_PROBE_TIMEOUT = 0.1
+KICK_REFRESH_MIN_INTERVAL = 10.0
 HEDGE_DELAY = 0.3
 HEDGE_WIDTH = 2
 MAX_REPLAY_BODY = 64 * 1024
@@ -115,8 +114,6 @@ CORE_DOMAINS: tuple[str, ...] = (
     "codeload.github.com",
     "objects.githubusercontent.com",
 )
-
-
 @dataclass(frozen=True, slots=True)
 class DomainConfig:
     tls_sni: bool = False
@@ -129,7 +126,6 @@ class DomainConfig:
     content_type: str = ""
     content_value: str = ""
     fake_server_name: str = ""
-
     def sni_for(self, domain: str, address: str = "") -> str | None:
         if not self.tls_sni:
             return None
@@ -142,8 +138,6 @@ class DomainConfig:
         if "@random" in value:
             value = value.replace("@random", str(int.from_bytes(os.urandom(4), "big")))
         return value or None
-
-
 DEFAULT_DOMAIN_CONFIG = DomainConfig(tls_sni=True)
 DOMAIN_CONFIGS: dict[str, DomainConfig] = {
     "github.com": DomainConfig(tls_sni=False),
@@ -220,11 +214,8 @@ WILDCARD_DOMAINS: tuple[str, ...] = (
     "*.githubcopilot.com",
     "*.app.github.dev",
 )
-
-
 class DomainPattern:
     __slots__ = ("text", "_regex", "key")
-
     def __init__(self, text: str) -> None:
         self.text = text
         escaped = re.escape(text).replace(r"\*", r"[^\.]*")
@@ -234,21 +225,14 @@ class DomainPattern:
             len(segments),
             tuple(seg.replace("*", "\uffff") for seg in reversed(segments)),
         )
-
     def match(self, domain: str) -> bool:
         return self._regex.match(domain) is not None
-
     def __repr__(self) -> str:
         return f"DomainPattern({self.text!r})"
-
-
 WILDCARD_PATTERNS: tuple[DomainPattern, ...] = tuple(
     DomainPattern(text) for text in WILDCARD_DOMAINS
 )
-
-
 class DomainSet:
-
     def __init__(self, configs: dict[str, DomainConfig] | None = None) -> None:
         if configs is None:
             source = dict(DOMAIN_CONFIGS)
@@ -261,7 +245,6 @@ class DomainSet:
             key=lambda item: item[0].key,
         )
         self._cache: dict[str, DomainConfig | None] = {}
-
     def get(self, domain: str) -> DomainConfig | None:
         domain = (domain or "").strip().lower().rstrip(".")
         if not domain:
@@ -277,18 +260,13 @@ class DomainSet:
             self._cache.clear()
         self._cache[domain] = found
         return found
-
     def match(self, domain: str) -> bool:
         return self.get(domain) is not None
-
     def config_or_default(self, domain: str) -> DomainConfig:
         return self.get(domain) or DEFAULT_DOMAIN_CONFIG
-
     @property
     def patterns(self) -> list[str]:
         return [pattern.text for pattern, _ in self._items]
-
-
 def can_bind(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform != "win32":
@@ -298,8 +276,6 @@ def can_bind(port: int) -> bool:
         except OSError:
             return False
         return True
-
-
 def pick_port(base: int, used: set[int]) -> int:
     for port in range(base, 65536):
         if port in used:
@@ -307,8 +283,6 @@ def pick_port(base: int, used: set[int]) -> int:
         if can_bind(port):
             return port
     raise RuntimeError(f"从 {base} 起找不到可用端口")
-
-
 BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
     "github.com": (
         "20.205.243.166",
@@ -423,8 +397,6 @@ BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
 }
 HINTS_FILE = HOME_DIR / "domains.json"
 _hints_memo: tuple[float, dict] | None = None
-
-
 def _domains_payload() -> dict:
     global _hints_memo
     try:
@@ -443,16 +415,12 @@ def _domains_payload() -> dict:
         payload = {}
     _hints_memo = (stamp, payload)
     return payload
-
-
 def _as_flag(value: object) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on", "启用", "是")
     return bool(value)
-
-
 def domain_hints() -> dict[str, tuple[str, ...]]:
     hints: dict[str, tuple[str, ...]] = {}
     for host, raw in _domains_payload().items():
@@ -471,8 +439,6 @@ def domain_hints() -> dict[str, tuple[str, ...]]:
         if name and addresses:
             hints[name] = tuple(addresses)
     return hints
-
-
 def domain_overrides() -> dict[str, DomainConfig]:
     overrides: dict[str, DomainConfig] = {}
     policy_keys = {
@@ -511,8 +477,6 @@ def domain_overrides() -> dict[str, DomainConfig]:
             content_value=str(content or ""),
         )
     return overrides
-
-
 def hint_ips(host: str) -> tuple[str, ...]:
     host = (host or "").lower().rstrip(".")
     user = domain_hints().get(host, ())

@@ -1,37 +1,29 @@
-
 import contextlib
 import os
 import subprocess
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
-
 import config
 import logfile
 import settings as settings_mod
 import syscfg
 from certs import CertService
-
-
 def _restore_parent(app) -> None:
     if app._tray_hidden:
         app._restore_window()
-
-
 def open_projects(app) -> None:
     _restore_parent(app)
     projects = app.projects
     dialog = app._dialog("加速项目", 720, 480)
     body = ttk.Frame(dialog, padding=(14, 12))
     body.pack(fill="both", expand=True)
-
     ttk.Label(
         body,
         text="这里决定加速哪些域名。改动会写进 projects.json，下次启动加速时生效。",
         foreground=app._palette["muted"],
         wraplength=660,
     ).pack(anchor="w")
-
     area = ttk.Frame(body)
     area.pack(fill="both", expand=True, pady=(8, 0))
     columns = ("name", "port", "policy", "state")
@@ -50,12 +42,10 @@ def open_projects(app) -> None:
     scrollbar.pack(side="right", fill="y")
     table.pack(side="left", fill="both", expand=True)
     table.configure(yscrollcommand=scrollbar.set)
-
     footer = ttk.Frame(body)
     footer.pack(fill="x", pady=(10, 0))
     hint = ttk.Label(footer, text="", foreground=app._palette["muted"])
     hint.pack(side="left")
-
     def policy_text(item) -> str:
         parts: list[str] = []
         sni = item.sni
@@ -70,7 +60,6 @@ def open_projects(app) -> None:
         if item.ip:
             parts.append(f"固定 {item.ip}")
         return "，".join(parts) or "默认"
-
     def render() -> None:
         selected = table.selection()
         for node in table.get_children():
@@ -111,7 +100,6 @@ def open_projects(app) -> None:
                 f"写入 hosts 的域名 {stats['hosts']} 个"
             )
         )
-
     def target_item():
         selection = table.selection()
         if not selection:
@@ -120,17 +108,14 @@ def open_projects(app) -> None:
         if not node.startswith("i:"):
             return None
         return projects.find(node[2:])
-
     def toggle(enabled: bool | None = None) -> None:
         item = target_item()
         if item is None:
             return
         projects.set_enabled(item.name, (not item.enabled) if enabled is None else enabled)
         render()
-
     table.bind("<Double-1>", lambda _event: toggle())
     table.bind("<space>", lambda _event: toggle())
-
     buttons = ttk.Frame(footer)
     buttons.pack(side="right")
     ttk.Button(buttons, text="全部启用", command=lambda: (projects.set_all_enabled(True), render())).pack(
@@ -143,11 +128,8 @@ def open_projects(app) -> None:
         side="left", padx=(0, 6)
     )
     ttk.Button(buttons, text="关闭", command=dialog.destroy).pack(side="left")
-
     render()
     app._place_dialog(dialog, 720, 480)
-
-
 def open_tools(app) -> None:
     _restore_parent(app)
     dialog = app._dialog("证书与 Hosts 工具", 460, 400)
@@ -167,13 +149,10 @@ def open_tools(app) -> None:
         body, textvariable=hint_var, foreground=app._palette["muted"], wraplength=400
     )
     hint.pack(anchor="w", pady=(10, 0))
-
     def new_certs() -> CertService:
         return CertService(app.projects.domain_set())
-
     def run_task(title: str, fn, finish_message) -> None:
         hint_var.set(f"{title}…")
-
         def worker() -> None:
             error = ""
             ok = False
@@ -184,7 +163,6 @@ def open_tools(app) -> None:
             dialog.after(
                 0, lambda: finish_task(ok, error, title, finish_message)
             )
-
         def finish_task(ok: bool, error: str, title: str, message) -> None:
             if callable(message):
                 text = message(ok)
@@ -194,15 +172,12 @@ def open_tools(app) -> None:
                 text = f"{text}（{error}）"
             hint_var.set(text)
             logfile.info(f"{title}：{'完成' if ok else '失败'} {error}", category="Tools")
-
         threading.Thread(target=worker, daemon=True, name="ghx-tools").start()
-
     def install_cert() -> None:
         def job() -> bool:
             certs = new_certs()
             certs.ensure_ca()
             return certs.install_trust()
-
         run_task(
             "安装证书",
             job,
@@ -212,7 +187,6 @@ def open_tools(app) -> None:
                 else "安装失败：certutil 不可用或被系统策略拦下"
             ),
         )
-
     def remove_cert() -> None:
         if not messagebox.askyesno(
             "移除证书",
@@ -220,10 +194,8 @@ def open_tools(app) -> None:
             parent=dialog,
         ):
             return
-
         def job() -> bool:
             return new_certs().remove_trust()
-
         run_task(
             "移除证书",
             job,
@@ -233,7 +205,6 @@ def open_tools(app) -> None:
                 else "没找到要移除的证书（可能本来就未安装）"
             ),
         )
-
     def view_cert() -> None:
         if not config.CA_CERT_FILE.is_file():
             hint_var.set("证书尚未生成：启动一次加速就会自动签发并安装。")
@@ -243,11 +214,9 @@ def open_tools(app) -> None:
             hint_var.set("已用系统证书查看器打开 ghx.crt。")
         except OSError as exc:
             hint_var.set(f"打不开证书文件：{exc}")
-
     def open_cert_folder() -> None:
         config.CA_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(config.CA_DIR))
-
     def edit_hosts() -> None:
         if not syscfg.supported() or not syscfg.HOSTS_PATH.is_file():
             hint_var.set("找不到 hosts 文件，此功能只在 Windows 上可用。")
@@ -260,7 +229,6 @@ def open_tools(app) -> None:
             hint_var.set(
                 "已在记事本打开 hosts；由本工具写入的记录在「# ghx」标记块里。"
             )
-
     def reset_hosts() -> None:
         if not messagebox.askyesno(
             "重置 Hosts 文件",
@@ -268,13 +236,11 @@ def open_tools(app) -> None:
             parent=dialog,
         ):
             return
-
         def job() -> bool:
             ok = syscfg.restore_hosts()
             syscfg.flush_dns()
             syscfg.notify_change()
             return ok
-
         run_task(
             "重置 Hosts",
             job,
@@ -284,16 +250,13 @@ def open_tools(app) -> None:
                 else "hosts 里没有本工具的记录，或没有写入权限"
             ),
         )
-
     def open_hosts_folder() -> None:
         if not syscfg.supported():
             hint_var.set("此功能只在 Windows 上可用。")
             return
         os.startfile(str(syscfg.HOSTS_PATH.parent))
-
     def open_log_folder() -> None:
         os.startfile(str(config.HOME_DIR))
-
     entries = (
         ("安装证书", install_cert),
         ("移除证书", remove_cert),
@@ -312,8 +275,6 @@ def open_tools(app) -> None:
     grid.columnconfigure(0, weight=1)
     grid.columnconfigure(2, weight=1)
     app._place_dialog(dialog, 460, 0)
-
-
 def open_settings(app) -> None:
     _restore_parent(app)
     dialog = app._dialog("加速设置", 560, 660)
@@ -328,7 +289,6 @@ def open_settings(app) -> None:
     canvas.pack(side="left", fill="both", expand=True)
     body = ttk.Frame(canvas)
     window = canvas.create_window((0, 0), window=body, anchor="nw")
-
     def _sync_scroll(_event=None) -> None:
         canvas.itemconfigure(window, width=canvas.winfo_width())
         canvas.configure(scrollregion=canvas.bbox("all"))
@@ -338,20 +298,15 @@ def open_settings(app) -> None:
         else:
             with contextlib.suppress(tk.TclError):
                 scroll.pack(side="right", fill="y")
-
     body.bind("<Configure>", _sync_scroll)
     canvas.bind("<Configure>", _sync_scroll)
-
     def _on_wheel(event) -> None:
         canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
-
     canvas.bind_all("<MouseWheel>", _on_wheel)
-
     def _on_destroy(event) -> None:
         if event.widget is dialog:
             with contextlib.suppress(tk.TclError):
                 canvas.unbind_all("<MouseWheel>")
-
     dialog.bind("<Destroy>", _on_destroy)
     mode_labels = [label for _value, label in settings_mod.MODE_CHOICES]
     label_to_mode = {label: value for value, label in settings_mod.MODE_CHOICES}
@@ -393,9 +348,7 @@ def open_settings(app) -> None:
     )
     proxy_var = tk.StringVar(value=app.settings.upstream_proxy)
     log_var = tk.StringVar(value=app.settings.log_level)
-
     row = 0
-
     ttk.Label(body, text="加速模式").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -403,7 +356,6 @@ def open_settings(app) -> None:
         body, textvariable=mode_var, values=mode_labels, state="readonly", width=30
     ).grid(row=row, column=1, columnspan=5, sticky="w", pady=(8, 2))
     row += 1
-
     ttk.Label(body, text="DNS 服务器").grid(
         row=row, column=0, sticky="nw", pady=(8, 2), padx=(0, 12)
     )
@@ -414,7 +366,6 @@ def open_settings(app) -> None:
         foreground=app._palette["muted"], wraplength=420,
     ).grid(row=row, column=1, columnspan=5, sticky="w")
     row += 1
-
     ttk.Label(body, text="代理监听地址").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -430,7 +381,6 @@ def open_settings(app) -> None:
         foreground=app._palette["muted"], wraplength=420,
     ).grid(row=row, column=1, columnspan=5, sticky="w")
     row += 1
-
     ttk.Label(body, text="代理端口").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -441,7 +391,6 @@ def open_settings(app) -> None:
         body, text="0 = 自动", foreground=app._palette["muted"]
     ).grid(row=row, column=2, columnspan=4, sticky="w", padx=(6, 0), pady=(8, 2))
     row += 1
-
     numbers = (
         ("connect_timeout", "连接超时", "秒"),
         ("speed_timeout", "测速超时", "秒"),
@@ -468,7 +417,6 @@ def open_settings(app) -> None:
             body, text=unit, foreground=app._palette["muted"]
         ).grid(row=line, column=column + 2, sticky="w", padx=(6, 16), pady=(8, 2))
     row += (len(numbers) + 1) // 2
-
     ttk.Label(body, text="IPv6").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -477,7 +425,6 @@ def open_settings(app) -> None:
         state="readonly", width=30,
     ).grid(row=row, column=1, columnspan=5, sticky="w", pady=(8, 2))
     row += 1
-
     ttk.Label(body, text="二级代理").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -491,7 +438,6 @@ def open_settings(app) -> None:
         foreground=app._palette["muted"], wraplength=420,
     ).grid(row=row, column=1, columnspan=5, sticky="w")
     row += 1
-
     ttk.Label(body, text="日志级别").grid(
         row=row, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
     )
@@ -500,7 +446,6 @@ def open_settings(app) -> None:
         state="readonly", width=12,
     ).grid(row=row, column=1, columnspan=2, sticky="w", pady=(8, 2))
     row += 1
-
     ttk.Checkbutton(body, text="双路并发优选（更快绕过坏线路）", variable=hedge_var).grid(
         row=row, column=0, columnspan=6, sticky="w", pady=(10, 2)
     )
@@ -537,7 +482,6 @@ def open_settings(app) -> None:
         variable=http_upgrade_var,
     ).grid(row=row, column=0, columnspan=6, sticky="w", pady=(2, 2))
     row += 1
-
     def read_float(key: str, name: str, low: float, high: float) -> float:
         text = values[key].get().strip()
         try:
@@ -547,7 +491,6 @@ def open_settings(app) -> None:
         if not low <= number <= high:
             raise ValueError(f"{name}需要在 {low:g} 到 {high:g} 之间")
         return number
-
     def read_int(key: str, name: str, low: int, high: int) -> int:
         text = values[key].get().strip()
         try:
@@ -557,7 +500,6 @@ def open_settings(app) -> None:
         if not low <= number <= high:
             raise ValueError(f"{name}需要在 {low} 到 {high} 之间")
         return number
-
     def save() -> None:
         try:
             servers = [
@@ -619,7 +561,6 @@ def open_settings(app) -> None:
             )
         elif old_mode == app.settings.mode:
             app._show_notice("info", "加速设置已保存", "多数选项即时生效。")
-
     buttons = ttk.Frame(outer)
     buttons.pack(fill="x", pady=(12, 0))
     ttk.Button(buttons, text="保存", command=save).pack(side="right")
@@ -631,8 +572,6 @@ def open_settings(app) -> None:
     app._place_dialog(
         dialog, 600, 480, max_height=dialog.winfo_screenheight() - 160
     )
-
-
 def open_status(app) -> None:
     _restore_parent(app)
     dialog = app._dialog("运行状态", 660, 380)
@@ -671,7 +610,6 @@ def open_status(app) -> None:
     footer.pack(fill="x", pady=(10, 0))
     hint = ttk.Label(footer, text="", foreground=app._palette["muted"])
     hint.pack(side="left")
-
     def refresh() -> None:
         for item in table.get_children():
             table.delete(item)
@@ -695,7 +633,6 @@ def open_status(app) -> None:
                 ),
             )
         hint.configure(text=f"共 {len(rows)} 个域名；时延为最近一次连接实测。")
-
     ttk.Button(footer, text="刷新", command=refresh).pack(side="right")
     ttk.Button(footer, text="关闭", command=dialog.destroy).pack(
         side="right", padx=(0, 8)

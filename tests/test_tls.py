@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import asyncio
 import contextlib
 import ssl
@@ -8,21 +7,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-
 import certs
 import config
 import tlsio
 from server import GhxServer
-
-
 class _FakeResolver:
     async def resolve(self, host: str, port: int = 443):
         yield "127.0.0.1"
-
     def invalidate(self, host: str) -> None:
         pass
-
-
 def _client_hello(server_name: str) -> bytes:
     name = server_name.encode("ascii")
     entry = b"\x00" + len(name).to_bytes(2, "big") + name
@@ -40,25 +33,19 @@ def _client_hello(server_name: str) -> bytes:
     )
     handshake = b"\x01" + len(body).to_bytes(3, "big") + body
     return b"\x16\x03\x01" + len(handshake).to_bytes(2, "big") + handshake
-
-
 class ClientHelloTest(unittest.TestCase):
     def test_sni_is_extracted(self) -> None:
         complete, sni = tlsio.parse_client_hello(_client_hello("gist.github.com"))
         self.assertTrue(complete)
         self.assertEqual(sni, "gist.github.com")
-
     def test_partial_record_is_incomplete(self) -> None:
         data = _client_hello("github.com")
         complete, sni = tlsio.parse_client_hello(data[:20])
         self.assertFalse(complete)
         self.assertEqual(sni, "")
-
     def test_plain_http_is_not_tls(self) -> None:
         with self.assertRaises(tlsio.NotTlsError):
             tlsio.parse_client_hello(b"GET / HTTP/1.1\r\n\r\n")
-
-
 @unittest.skipUnless(certs.find_openssl(), "需要 openssl 才能签发测试证书")
 @unittest.skipUnless(sys.platform == "win32", "接管端口的测试只在 Windows 上跑")
 class SniHandshakeTest(unittest.IsolatedAsyncioTestCase):
@@ -79,13 +66,11 @@ class SniHandshakeTest(unittest.IsolatedAsyncioTestCase):
         self.server = GhxServer(_FakeResolver(), self.certs, self.domain_set)
         ports = await self.server.start(strict=False)
         self.port = ports["https"]
-
     async def asyncTearDown(self) -> None:
         await self.server.stop()
         for patch in self._patches:
             patch.stop()
         self._tmp.cleanup()
-
     async def test_leaf_for_sni_and_http11_alpn(self) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
@@ -108,7 +93,5 @@ class SniHandshakeTest(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
             with contextlib.suppress(Exception):
                 await reader.read()
-
-
 if __name__ == "__main__":
     unittest.main()
