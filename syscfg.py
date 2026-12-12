@@ -178,7 +178,7 @@ def _read_proxy_values() -> dict[str, object] | None:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH) as key:
             snapshot: dict[str, object] = {}
-            for name in (VALUE_ENABLE, VALUE_SERVER, VALUE_AUTOCONFIG):
+            for name in (VALUE_ENABLE, VALUE_SERVER, VALUE_AUTOCONFIG, VALUE_OVERRIDE):
                 try:
                     snapshot[name] = winreg.QueryValueEx(key, name)[0]
                 except FileNotFoundError:
@@ -271,7 +271,9 @@ def restore_auto_config(snapshot: dict) -> None:
         ) as key:
             enabled = snapshot.get(VALUE_ENABLE)
             winreg.SetValueEx(key, VALUE_ENABLE, 0, winreg.REG_DWORD, int(enabled or 0))
-            for name in (VALUE_SERVER, VALUE_AUTOCONFIG):
+            for name in (VALUE_SERVER, VALUE_AUTOCONFIG, VALUE_OVERRIDE):
+                if name not in snapshot:
+                    continue
                 value = snapshot.get(name)
                 if value is None:
                     with contextlib.suppress(FileNotFoundError):
@@ -279,6 +281,146 @@ def restore_auto_config(snapshot: dict) -> None:
                 else:
                     winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
         notify_change()
+
+
+def enable_system_proxy(port: int) -> bool:
+    if not supported():
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, VALUE_ENABLE, 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, VALUE_SERVER, 0, winreg.REG_SZ, f"127.0.0.1:{port}")
+            with contextlib.suppress(FileNotFoundError):
+                winreg.DeleteValue(key, VALUE_AUTOCONFIG)
+            winreg.SetValueEx(key, VALUE_OVERRIDE, 0, winreg.REG_SZ, "<local>")
+        notify_change()
+        return True
+    except OSError:
+        return False
+
+
+
+def _run_powershell(script: str, timeout: float = 25.0) -> tuple[bool, str]:
+    if not supported():
+        return False, ""
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=0x08000000,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    return proc.returncode == 0, (proc.stdout or "").strip()
+
+
+IPV6_BACKUP_DNS = "2400:3200::1"
+
+
+def dns_snapshot() -> list[dict] | None:
+    script = (
+        "$ErrorActionPreference='Stop';"
+        'Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=TRUE" |'
+        " Select-Object InterfaceIndex,DHCPEnabled,DNSServerSearchOrder |"
+        " ConvertTo-Json -Compress -Depth 3"
+    )
+    ok, out = _run_powershell(script)
+    if not ok:
+        return None
+    if not out:
+        return []
+    try:
+        payload = json.loads(out)
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        return None
+    snapshot: list[dict] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("InterfaceIndex") or 0)
+        except (TypeError, ValueError):
+            continue
+        if index <= 0:
+            continue
+        servers = item.get("DNSServerSearchOrder") or []
+        if isinstance(servers, str):
+            servers = [servers]
+        clean = [str(value).strip() for value in servers if str(value).strip()]
+        snapshot.append(
+            {
+                "index": index,
+                "dhcp": bool(item.get("DHCPEnabled")),
+                "servers": clean,
+            }
+        )
+    return snapshot
+
+
+def _set_dns_script(snapshot: list[dict], servers: tuple[str, ...] | None) -> str:
+    lines = ["$ErrorActionPreference='Stop'"]
+    for item in snapshot:
+        index = int(item.get("index") or 0)
+        if index <= 0:
+            continue
+        if servers is None:
+            original = [str(value) for value in item.get("servers") or []]
+            if original:
+                joined = ",".join(f"'{value}'" for value in original)
+                lines.append(
+                    f"Set-DnsClientServerAddress -InterfaceIndex {index} "
+                    f"-ServerAddresses @({joined})"
+                )
+            else:
+                lines.append(
+                    f"Set-DnsClientServerAddress -InterfaceIndex {index} -ResetServerAddresses"
+                )
+        else:
+            joined = ",".join(f"'{value}'" for value in servers)
+            lines.append(
+                f"Set-DnsClientServerAddress -InterfaceIndex {index} "
+                f"-ServerAddresses @({joined})"
+            )
+    return ";".join(lines)
+
+
+def dns_apply(snapshot: list[dict], server: str = "127.0.0.1", backup: str = "223.5.5.5") -> bool:
+    if not supported() or not snapshot:
+        return False
+    ok, _out = _run_powershell(
+        _set_dns_script(snapshot, (server, backup, "::1", IPV6_BACKUP_DNS))
+    )
+    if ok:
+        flush_dns()
+    return ok
+
+
+def dns_restore(snapshot: list[dict]) -> bool:
+    if not supported() or not snapshot:
+        return False
+    ok, _out = _run_powershell(_set_dns_script(snapshot, None))
+    if ok:
+        flush_dns()
+    return ok
 
 
 def _git_run(args: list[str]) -> tuple[bool, str]:
@@ -347,6 +489,7 @@ def git_proxy_restore(snap: dict[str, str | None]) -> None:
 
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "GHX"
+AUTOSTART_TASK_NAME = "GHX"
 
 
 def autostart_supported() -> bool:
@@ -366,21 +509,35 @@ def _autostart_command() -> str:
     return f'"{interpreter}" "{script}"'
 
 
-def autostart_enabled() -> bool:
+def is_elevated() -> bool:
     if not supported():
         return False
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
-            value = winreg.QueryValueEx(key, AUTOSTART_NAME)[0]
-        return bool(str(value).strip())
-    except (OSError, ValueError):
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
         return False
 
 
-def set_autostart(enabled: bool) -> bool:
+def _run_schtasks(args: list[str]) -> bool:
     if not supported():
         return False
+    try:
+        proc = subprocess.run(
+            ["schtasks", *args],
+            capture_output=True,
+            timeout=20,
+            creationflags=0x08000000,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def autostart_task_exists() -> bool:
+    return _run_schtasks(["/Query", "/TN", AUTOSTART_TASK_NAME])
+
+
+def _run_key_set(enabled: bool) -> bool:
     try:
         import winreg
         with winreg.OpenKey(
@@ -396,6 +553,38 @@ def set_autostart(enabled: bool) -> bool:
         return True
     except OSError:
         return False
+
+
+def autostart_enabled() -> bool:
+    if not supported():
+        return False
+    if autostart_task_exists():
+        return True
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            value = winreg.QueryValueEx(key, AUTOSTART_NAME)[0]
+        return bool(str(value).strip())
+    except (OSError, ValueError):
+        return False
+
+
+def set_autostart(enabled: bool) -> bool:
+    if not supported():
+        return False
+    if not enabled:
+        _run_schtasks(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+        return _run_key_set(False)
+    if is_elevated() and _run_schtasks(
+        [
+            "/Create", "/F", "/TN", AUTOSTART_TASK_NAME,
+            "/SC", "ONLOGON", "/RL", "HIGHEST",
+            "/TR", _autostart_command(),
+        ]
+    ):
+        _run_key_set(False)
+        return True
+    return _run_key_set(True)
 
 
 def save_state(payload: dict) -> None:

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import contextlib
 import ipaddress
 import json
 import os
@@ -7,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 
 def app_dir() -> Path:
@@ -27,6 +28,10 @@ HOME_DIR = _state_home()
 USAGE_FILE = HOME_DIR / "usage.json"
 ENDPOINTS_FILE = HOME_DIR / "endpoints.json"
 LOG_FILE = HOME_DIR / "ghx.log"
+SETTINGS_FILE = HOME_DIR / "settings.json"
+PROJECTS_FILE = HOME_DIR / "projects.json"
+STATE_FILE = HOME_DIR / "state.json"
+SETTINGS_VERSION = 1
 CA_DIR = HOME_DIR / "cacert"
 CA_CERT_FILE = CA_DIR / "ghx.crt"
 CA_KEY_FILE = CA_DIR / "ghx.key"
@@ -37,9 +42,12 @@ GIT_PORT_BASE = 9418
 HTTP_PORT_BASE = 80
 HTTPS_PORT_BASE = 443
 PROXY_PORT_BASE = 38457
+PROXY_HOST = "127.0.0.1"
+PROXY_PORT = 0
+HTTP_TO_HTTPS = False
 PAC_PATH = "/proxy.pac"
 MAX_HEADER = 64 * 1024
-BUF_SIZE = 64 * 1024
+BUF_SIZE = 128 * 1024
 CLIENT_IDLE_TIMEOUT = 120.0
 HEAD_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 10.0
@@ -48,6 +56,18 @@ DNS_RESOLVE_TIMEOUT = 4.0
 TLS_HANDSHAKE_TIMEOUT = 10.0
 MAX_IP_COUNT = 3
 MAX_CANDIDATES = 8
+MAX_MEASURE_CANDIDATES = 12
+TLS_PROBE = True
+TLS_PROBE_LIMIT = 3
+RESPONSE_HEAD_TIMEOUT = 30.0
+POOL = True
+POOL_TTL = 45.0
+POOL_PER_HOST = 2
+POOL_TOTAL = 40
+PREFETCH = True
+SSH_FALLBACK = True
+SSH_HEDGE_DELAY = 0.5
+WRITE_BATCH = 256 * 1024
 DOMAIN_ADDRESS_TTL = 600.0
 ELAPSED_TTL_OK = 300.0
 ELAPSED_TTL_BAD = 60.0
@@ -59,6 +79,32 @@ STATE_TTL_BAD = 60.0
 REFRESH_PAUSE = 1.0
 REFRESH_INTERVAL = 30.0
 MEASURE_CONCURRENCY = 6
+DEFAULT_DNS_SERVERS: tuple[str, ...] = (
+    "https://doh.pub/dns-query",
+    "https://dns.alidns.com/dns-query",
+    "https://dns.google/dns-query",
+    "223.5.5.5",
+    "119.29.29.29",
+)
+DNS_SERVERS: tuple[str, ...] = DEFAULT_DNS_SERVERS
+DNS_FALLBACK_SYSTEM = True
+DNS_CHECK = True
+MODE = "auto"
+LOG_LEVEL = "Info"
+LOG_MAX_BYTES = 1024 * 1024
+RETRY_ATTEMPTS = 2
+HEDGE_DELAY = 0.3
+HEDGE_WIDTH = 2
+MAX_REPLAY_BODY = 64 * 1024
+FAILURE_COOLDOWN = 30.0
+FAILURE_COOLDOWN_MAX = 300.0
+SOCKET_BUFFER = 256 * 1024
+IPV6 = "auto"
+IPV6_AUTO = True
+POOL_MAX_REQUESTS = 100
+POOL_MAX_AGE = 300.0
+UPSTREAM_PROXY = ""
+UPSTREAM_PROXY_TIMEOUT = 8.0
 CORE_DOMAINS: tuple[str, ...] = (
     "github.com",
     "api.github.com",
@@ -82,11 +128,12 @@ class DomainConfig:
     status: int = 0
     content_type: str = ""
     content_value: str = ""
+    fake_server_name: str = ""
 
     def sni_for(self, domain: str, address: str = "") -> str | None:
         if not self.tls_sni:
             return None
-        pattern = self.tls_sni_pattern or "@domain"
+        pattern = self.fake_server_name or self.tls_sni_pattern or "@domain"
         value = pattern
         if "@domain" in value:
             value = value.replace("@domain", domain)
@@ -104,21 +151,38 @@ DOMAIN_CONFIGS: dict[str, DomainConfig] = {
     "githubstatus.com": DomainConfig(tls_sni=False),
     "gist.github.com": DomainConfig(tls_ignore_name_mismatch=True),
     "vscode-auth.github.com": DomainConfig(tls_sni=True),
+    "alive.github.com": DomainConfig(tls_sni=True),
+    "api.githubcopilot.com": DomainConfig(tls_sni=True),
     "*.github.com": DomainConfig(tls_ignore_name_mismatch=True),
     "*.github.io": DomainConfig(tls_ignore_name_mismatch=True),
     "*.githubapp.com": DomainConfig(tls_ignore_name_mismatch=True),
     "*.githubassets.com": DomainConfig(tls_ignore_name_mismatch=True),
     "*.githubusercontent.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.githubcopilot.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.githubpreview.dev": DomainConfig(tls_ignore_name_mismatch=True),
+    "*.app.github.dev": DomainConfig(tls_ignore_name_mismatch=True),
+    "ghcr.io": DomainConfig(tls_sni=True),
+    "npm.pkg.github.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "maven.pkg.github.com": DomainConfig(tls_ignore_name_mismatch=True),
+    "github.dev": DomainConfig(tls_sni=True),
     "*.nuget.org": DomainConfig(tls_sni=True),
     "*.maven.org": DomainConfig(tls_sni=True),
+    "github-cloud.s3.amazonaws.com": DomainConfig(tls_sni=True),
+    "github-production-release-asset-2e65be.s3.amazonaws.com": DomainConfig(tls_sni=True),
+    "github-production-user-asset-6210df.s3.amazonaws.com": DomainConfig(tls_sni=True),
+    "github-production-repository-file-5c1aeb.s3.amazonaws.com": DomainConfig(tls_sni=True),
 }
 HOSTS_DOMAINS: tuple[str, ...] = (
     "github.com",
     "www.github.com",
     "api.github.com",
+    "uploads.github.com",
     "gist.github.com",
     "githubstatus.com",
     "vscode-auth.github.com",
+    "alive.github.com",
+    "central.github.com",
+    "desktop.github.com",
     "github.githubassets.com",
     "collector.github.com",
     "avatars.githubusercontent.com",
@@ -133,6 +197,19 @@ HOSTS_DOMAINS: tuple[str, ...] = (
     "private-user-images.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
+    "github-registry-files.githubusercontent.com",
+    "pipelines.actions.githubusercontent.com",
+    "pkg-containers.githubusercontent.com",
+    "copilot-proxy.githubusercontent.com",
+    "ghcr.io",
+    "npm.pkg.github.com",
+    "maven.pkg.github.com",
+    "api.githubcopilot.com",
+    "github.dev",
+    "github-cloud.s3.amazonaws.com",
+    "github-production-release-asset-2e65be.s3.amazonaws.com",
+    "github-production-user-asset-6210df.s3.amazonaws.com",
+    "github-production-repository-file-5c1aeb.s3.amazonaws.com",
 )
 WILDCARD_DOMAINS: tuple[str, ...] = (
     "*.github.com",
@@ -140,6 +217,8 @@ WILDCARD_DOMAINS: tuple[str, ...] = (
     "*.githubassets.com",
     "*.github.io",
     "*.githubapp.com",
+    "*.githubcopilot.com",
+    "*.app.github.dev",
 )
 
 
@@ -163,10 +242,20 @@ class DomainPattern:
         return f"DomainPattern({self.text!r})"
 
 
+WILDCARD_PATTERNS: tuple[DomainPattern, ...] = tuple(
+    DomainPattern(text) for text in WILDCARD_DOMAINS
+)
+
+
 class DomainSet:
 
     def __init__(self, configs: dict[str, DomainConfig] | None = None) -> None:
-        source = DOMAIN_CONFIGS if configs is None else configs
+        if configs is None:
+            source = dict(DOMAIN_CONFIGS)
+            with contextlib.suppress(Exception):
+                source.update(domain_overrides())
+        else:
+            source = configs
         self._items = sorted(
             ((DomainPattern(text), cfg) for text, cfg in source.items()),
             key=lambda item: item[0].key,
@@ -221,6 +310,56 @@ def pick_port(base: int, used: set[int]) -> int:
 
 
 BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
+    "github.com": (
+        "20.205.243.166",
+        "20.27.177.113",
+        "20.200.245.247",
+        "20.233.83.145",
+        "20.201.28.151",
+        "140.82.112.3",
+        "140.82.113.3",
+        "140.82.114.3",
+        "140.82.121.3",
+    ),
+    "www.github.com": (
+        "20.205.243.166",
+        "20.27.177.113",
+        "140.82.112.3",
+        "140.82.113.3",
+    ),
+    "api.github.com": (
+        "20.205.243.168",
+        "20.27.177.116",
+        "20.200.245.245",
+        "140.82.112.5",
+        "140.82.113.5",
+        "140.82.114.5",
+    ),
+    "codeload.github.com": (
+        "20.205.243.165",
+        "20.27.177.114",
+        "140.82.112.9",
+        "140.82.113.9",
+        "140.82.114.9",
+    ),
+    "gist.github.com": (
+        "20.205.243.166",
+        "20.27.177.113",
+        "140.82.112.3",
+        "140.82.113.3",
+    ),
+    "github.githubassets.com": (
+        "185.199.108.154",
+        "185.199.109.154",
+        "185.199.110.154",
+        "185.199.111.154",
+    ),
+    "github.io": (
+        "185.199.108.153",
+        "185.199.109.153",
+        "185.199.110.153",
+        "185.199.111.153",
+    ),
     "release-assets.githubusercontent.com": (
         "185.199.108.133",
         "185.199.109.133",
@@ -283,10 +422,10 @@ BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
     ),
 }
 HINTS_FILE = HOME_DIR / "domains.json"
-_hints_memo: tuple[float, dict[str, tuple[str, ...]]] | None = None
+_hints_memo: tuple[float, dict] | None = None
 
 
-def domain_hints() -> dict[str, tuple[str, ...]]:
+def _domains_payload() -> dict:
     global _hints_memo
     try:
         stamp = HINTS_FILE.stat().st_mtime
@@ -295,30 +434,83 @@ def domain_hints() -> dict[str, tuple[str, ...]]:
         return {}
     if _hints_memo is not None and _hints_memo[0] == stamp:
         return _hints_memo[1]
-    hints: dict[str, tuple[str, ...]] = {}
     try:
         with open(HINTS_FILE, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
     except (OSError, ValueError):
         payload = {}
-    if isinstance(payload, dict):
-        for host, raw in payload.items():
-            name = str(host).strip().lower().rstrip(".")
-            value = raw.get("ips") or raw.get("ip") if isinstance(raw, dict) else raw
-            if isinstance(value, str):
-                value = [value]
-            if not isinstance(value, (list, tuple)):
+    if not isinstance(payload, dict):
+        payload = {}
+    _hints_memo = (stamp, payload)
+    return payload
+
+
+def _as_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "启用", "是")
+    return bool(value)
+
+
+def domain_hints() -> dict[str, tuple[str, ...]]:
+    hints: dict[str, tuple[str, ...]] = {}
+    for host, raw in _domains_payload().items():
+        name = str(host).strip().lower().rstrip(".")
+        value = raw.get("ips") or raw.get("ip") if isinstance(raw, dict) else raw
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            continue
+        addresses: list[str] = []
+        for item in value:
+            try:
+                addresses.append(str(ipaddress.ip_address(str(item).strip())))
+            except ValueError:
                 continue
-            addresses: list[str] = []
-            for item in value:
-                try:
-                    addresses.append(str(ipaddress.ip_address(str(item).strip())))
-                except ValueError:
-                    continue
-            if name and addresses:
-                hints[name] = tuple(addresses)
-    _hints_memo = (stamp, hints)
+        if name and addresses:
+            hints[name] = tuple(addresses)
     return hints
+
+
+def domain_overrides() -> dict[str, DomainConfig]:
+    overrides: dict[str, DomainConfig] = {}
+    policy_keys = {
+        "sni",
+        "tls_sni",
+        "ignore_name_mismatch",
+        "status",
+        "content_type",
+        "content",
+        "value",
+    }
+    for host, raw in _domains_payload().items():
+        name = str(host).strip().lower().rstrip(".")
+        if not name or not isinstance(raw, dict):
+            continue
+        if not policy_keys.intersection(raw):
+            continue
+        sni = raw.get("sni", raw.get("tls_sni"))
+        if isinstance(sni, bool):
+            tls_sni, pattern = sni, ""
+        elif sni:
+            tls_sni, pattern = True, str(sni)
+        else:
+            tls_sni, pattern = True, ""
+        try:
+            status = int(raw.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        content = raw.get("content", raw.get("value", ""))
+        overrides[name] = DomainConfig(
+            tls_sni=tls_sni,
+            tls_sni_pattern=pattern,
+            tls_ignore_name_mismatch=_as_flag(raw.get("ignore_name_mismatch", False)),
+            status=max(0, min(599, status)),
+            content_type=str(raw.get("content_type") or ""),
+            content_value=str(content or ""),
+        )
+    return overrides
 
 
 def hint_ips(host: str) -> tuple[str, ...]:

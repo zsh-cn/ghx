@@ -51,6 +51,29 @@ class DomainPatternTest(unittest.TestCase):
         self.assertEqual(domain_set.patterns, ["b.github.com"])
 
 
+class CoverageTest(unittest.TestCase):
+    def test_github_ecosystem_is_covered(self) -> None:
+        domain_set = config.DomainSet()
+        for host in (
+            "github.com",
+            "alive.github.com",
+            "api.githubcopilot.com",
+            "copilot-proxy.githubusercontent.com",
+            "raw.githubusercontent.com",
+            "someone.github.io",
+            "x-8080.app.github.dev",
+            "github-cloud.s3.amazonaws.com",
+            "ghcr.io",
+        ):
+            self.assertTrue(domain_set.match(host), host)
+        self.assertFalse(domain_set.match("example.com"))
+
+    def test_hosts_list_covers_what_hosts_can_write(self) -> None:
+        for host in ("alive.github.com", "api.githubcopilot.com", "ghcr.io"):
+            self.assertIn(host, config.HOSTS_DOMAINS)
+        self.assertNotIn("ssh.github.com", config.HOSTS_DOMAINS)
+
+
 class SniTest(unittest.TestCase):
     def test_sni_disabled_returns_none(self) -> None:
         cfg = config.DomainConfig(tls_sni=False)
@@ -107,10 +130,73 @@ class HintTest(unittest.TestCase):
 
     def test_broken_json_does_not_raise(self) -> None:
         self.path.write_text("{", encoding="utf-8")
-        self.assertEqual(config.hint_ips("github.com"), ())
+        self.assertEqual(config.hint_ips("central.github.com"), ())
 
     def test_unknown_host_has_no_hints(self) -> None:
         self.assertEqual(config.hint_ips("example.com"), ())
+
+
+class OverrideTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "domains.json"
+        self._patch = mock.patch.object(config, "HINTS_FILE", self.path)
+        self._patch.start()
+        config._hints_memo = None
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        config._hints_memo = None
+        self._tmp.cleanup()
+
+    def test_status_and_content_override(self) -> None:
+        self.path.write_text(
+            json.dumps(
+                {"collector.github.com": {"status": 204, "content": "bye"}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        domain_set = config.DomainSet()
+        cfg = domain_set.config_or_default("collector.github.com")
+        self.assertEqual(cfg.status, 204)
+        self.assertEqual(cfg.content_value, "bye")
+
+    def test_sni_and_ignore_mismatch_override(self) -> None:
+        self.path.write_text(
+            json.dumps(
+                {
+                    "github.com": {"ips": ["1.2.3.4"], "sni": False},
+                    "raw.githubusercontent.com": {"ignore_name_mismatch": "on"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        domain_set = config.DomainSet()
+        self.assertFalse(domain_set.config_or_default("github.com").tls_sni)
+        self.assertTrue(
+            domain_set.config_or_default("raw.githubusercontent.com").tls_ignore_name_mismatch
+        )
+        self.assertEqual(config.hint_ips("github.com")[0], "1.2.3.4")
+
+    def test_ips_only_leaves_builtin_policy(self) -> None:
+        self.path.write_text(
+            json.dumps({"github.com": {"ips": ["1.2.3.4"]}}), encoding="utf-8"
+        )
+        cfg = config.DomainSet().config_or_default("github.com")
+        self.assertFalse(cfg.tls_sni, "只写地址不应改掉 github.com 的既有策略")
+
+    def test_explicit_configs_ignore_file(self) -> None:
+        self.path.write_text(
+            json.dumps({"unit.test": {"status": 204}}), encoding="utf-8"
+        )
+        domain_set = config.DomainSet({"unit.test": config.DomainConfig()})
+        self.assertEqual(domain_set.config_or_default("unit.test").status, 0)
+
+    def test_broken_file_keeps_builtins(self) -> None:
+        self.path.write_text("{", encoding="utf-8")
+        domain_set = config.DomainSet()
+        self.assertTrue(domain_set.match("github.com"))
 
 
 class PortTest(unittest.TestCase):

@@ -78,7 +78,7 @@ def _read_sni(body: bytes) -> str:
 
 
 class TlsStream:
-    __slots__ = ("reader", "writer", "ctx", "_incoming", "_outgoing", "_obj", "_eof")
+    __slots__ = ("reader", "writer", "ctx", "_incoming", "_outgoing", "_obj", "_eof", "_pending")
 
     def __init__(
         self,
@@ -104,12 +104,34 @@ class TlsStream:
             server_hostname=server_hostname,
         )
         self._eof = False
+        self._pending = bytearray()
+
+    @property
+    def buffered(self) -> int:
+        return len(self._pending)
 
     async def _flush(self) -> None:
         data = self._outgoing.read()
         if data:
             self.writer.write(data)
             await self.writer.drain()
+
+    async def _write_all(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            try:
+                sent = self._obj.write(view)
+            except ssl.SSLWantWriteError:
+                await self._flush()
+                continue
+            except ssl.SSLWantReadError:
+                await self._flush()
+                await self._feed(None)
+                continue
+            if sent <= 0:
+                raise ConnectionError("TLS 写不出去")
+            view = view[sent:]
+        await self._flush()
 
     async def _feed(self, timeout: float | None) -> bool:
         if self._eof:
@@ -142,6 +164,8 @@ class TlsStream:
                 await self._flush()
 
     async def read(self, size: int = BUF_SIZE) -> bytes:
+        if self._pending:
+            await self.flush()
         while True:
             try:
                 data = self._obj.read(size)
@@ -162,23 +186,31 @@ class TlsStream:
             except (ssl.SSLEOFError, ssl.SSLZeroReturnError, OSError):
                 return b""
 
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes, *, flush: bool = True) -> None:
         if not data:
             return
-        for _ in range(8):
-            try:
-                self._obj.write(data)
-                await self._flush()
+        if not flush:
+            self._pending += data
+            if len(self._pending) < config.WRITE_BATCH:
                 return
-            except ssl.SSLWantWriteError:
-                await self._flush()
-            except ssl.SSLWantReadError:
-                await self._flush()
-                await self._feed(None)
-        raise ConnectionError("TLS 写不出去")
+            batch = bytes(self._pending)
+            self._pending.clear()
+            await self._write_all(batch)
+            return
+        if self._pending:
+            data = bytes(self._pending) + data
+            self._pending.clear()
+        await self._write_all(data)
+
+    async def flush(self) -> None:
+        if self._pending:
+            batch = bytes(self._pending)
+            self._pending.clear()
+            await self._write_all(batch)
+        await self._flush()
 
     async def drain(self) -> None:
-        await self._flush()
+        await self.flush()
 
     def peer_cert(self) -> dict:
         with contextlib.suppress(Exception):
@@ -187,13 +219,29 @@ class TlsStream:
 
     async def close(self) -> None:
         with contextlib.suppress(Exception):
+            await self.flush()
+        with contextlib.suppress(Exception):
+            self._obj.unwrap()
+        with contextlib.suppress(Exception):
             await self._flush()
         with contextlib.suppress(Exception):
             self.writer.close()
 
 
 class Conn:
-    __slots__ = ("reader", "writer", "tls", "host", "port", "_buf", "_closed")
+    __slots__ = (
+        "reader",
+        "writer",
+        "tls",
+        "host",
+        "port",
+        "peer_ip",
+        "_buf",
+        "_closed",
+        "pooled",
+        "uses",
+        "created",
+    )
 
     def __init__(
         self,
@@ -206,13 +254,24 @@ class Conn:
         self.tls = tls
         self.host = ""
         self.port = 0
+        self.peer_ip = ""
         self._buf = bytearray()
         self._closed = False
+        self.pooled = False
+        self.uses = 0
+        self.created = 0.0
 
     @property
     def peer(self) -> str:
         info = self.writer.get_extra_info("peername")
         return f"{info[0]}:{info[1]}" if info else "?"
+
+    @property
+    def closed(self) -> bool:
+        if self._closed:
+            return True
+        transport = self.writer.transport
+        return transport is None or transport.is_closing()
 
     async def _fill(self, timeout: float | None) -> bool:
         read = self.tls.read() if self.tls is not None else self.reader.read(BUF_SIZE)
@@ -267,19 +326,34 @@ class Conn:
         if data:
             self._buf[:0] = data
 
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes, *, flush: bool = True) -> None:
         if self.tls is not None:
-            await self.tls.write(data)
+            await self.tls.write(data, flush=flush)
         else:
             self.writer.write(data)
-            await self.writer.drain()
+            if flush:
+                await self.writer.drain()
 
-    async def drain(self) -> None:
+    @property
+    def buffered(self) -> int:
         if self.tls is not None:
-            await self.tls.drain()
+            return self.tls.buffered
+        transport = self.writer.transport
+        if transport is None:
+            return 0
+        with contextlib.suppress(Exception):
+            return int(transport.get_write_buffer_size())
+        return 0
+
+    async def flush(self) -> None:
+        if self.tls is not None:
+            await self.tls.flush()
         else:
             with contextlib.suppress(Exception):
                 await self.writer.drain()
+
+    async def drain(self) -> None:
+        await self.flush()
 
     async def write_eof(self) -> None:
         if self.tls is not None or self._closed:

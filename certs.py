@@ -109,6 +109,40 @@ def _safe_name(domain: str) -> str:
     return re.sub(r"[^a-z0-9._-]", "_", name) or FALLBACK_NAME
 
 
+HARDEN_MARKER = ".hardened"
+
+
+def _harden(path: Path) -> None:
+    if sys.platform == "win32":
+        user = os.environ.get("USERNAME") or ""
+        if not user:
+            return
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+                capture_output=True,
+                timeout=15,
+                creationflags=_no_window(),
+            )
+    else:
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+
+
+def _harden_existing() -> None:
+    marker = config.CA_DIR / HARDEN_MARKER
+    if marker.is_file():
+        return
+    targets = [config.CA_KEY_FILE]
+    if config.LEAF_DIR.is_dir():
+        targets.extend(sorted(config.LEAF_DIR.glob("*.key")))
+    for path in targets:
+        if path.is_file():
+            _harden(path)
+    with contextlib.suppress(OSError):
+        marker.write_text("private keys restricted to current user\n", encoding="ascii")
+
+
 class CertService:
 
     def __init__(self, domain_set: config.DomainSet | None = None) -> None:
@@ -124,12 +158,15 @@ class CertService:
     def ensure_ca(self) -> bool:
         config.CA_DIR.mkdir(parents=True, exist_ok=True)
         config.LEAF_DIR.mkdir(parents=True, exist_ok=True)
+        _harden_existing()
         if config.CA_CERT_FILE.is_file() and config.CA_KEY_FILE.is_file():
+            _harden(config.CA_KEY_FILE)
             return False
         if not self.openssl:
             raise CertError("找不到 openssl，无法生成本机证书")
         with self._lock:
             if config.CA_CERT_FILE.is_file() and config.CA_KEY_FILE.is_file():
+                _harden(config.CA_KEY_FILE)
                 return False
             for path in (config.CA_CERT_FILE, config.CA_KEY_FILE):
                 with contextlib.suppress(OSError):
@@ -189,6 +226,30 @@ class CertService:
             if proc.returncode == 0:
                 return True
         return False
+
+    def remove_trust(self) -> bool:
+        certutil = shutil.which("certutil")
+        if not certutil:
+            return False
+        thumb = self.thumbprint()
+        names = [name for name in (thumb, "GHX") if name]
+        for extra in (["-user"], []):
+            for name in names:
+                try:
+                    subprocess.run(
+                        [certutil, *extra, "-delstore", "Root", name],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                        creationflags=_no_window(),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        if thumb:
+            return not self._in_store(certutil, thumb)
+        return True
 
     def thumbprint(self) -> str:
         if self._thumbprint:
@@ -253,16 +314,15 @@ class CertService:
             for path in (csr, ext):
                 with contextlib.suppress(OSError):
                     path.unlink()
+        _harden(key)
         return crt, key
 
     def _pick_name(self, domain: str) -> str:
-        if domain in config.HOSTS_DOMAINS or domain in config.WILDCARD_DOMAINS:
+        if domain in config.HOSTS_DOMAINS:
             return domain
-        labels = domain.split(".")
-        for count in range(1, len(labels)):
-            wildcard = "*." + ".".join(labels[count:])
-            if wildcard in config.WILDCARD_DOMAINS:
-                return wildcard
+        for pattern in config.WILDCARD_PATTERNS:
+            if pattern.match(domain):
+                return pattern.text
         return FALLBACK_NAME
 
     def context_for(self, domain: str) -> ssl.SSLContext:
@@ -307,18 +367,25 @@ class CertService:
         ).start()
 
     def prewarm(self) -> None:
-        names = list(
-            dict.fromkeys((*config.HOSTS_DOMAINS, *config.WILDCARD_DOMAINS, FALLBACK_NAME))
-        )
-        pending = [
-            name
-            for name in names
-            if not self._fresh(name)
-        ]
-        if not pending:
-            return
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(self._ensure_leaf, pending))
+        self._ensure_leaf(FALLBACK_NAME)
+        threading.Thread(target=self._prewarm_rest, name="ghx-cert-prewarm", daemon=True).start()
+
+    def _prewarm_rest(self) -> None:
+        try:
+            names = {
+                self._pick_name(name)
+                for name in (*config.HOSTS_DOMAINS, *config.WILDCARD_DOMAINS)
+            }
+            pending = [
+                name
+                for name in names
+                if name != FALLBACK_NAME and not self._fresh(name)
+            ]
+            if pending:
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(self._ensure_leaf, pending))
+        except Exception:
+            pass
 
     def _fresh(self, name: str) -> bool:
         crt = config.LEAF_DIR / f"{_safe_name(name)}.crt"
@@ -393,3 +460,26 @@ def name_matches(names: list[str], domain: str) -> bool:
             if domain.endswith(base) and domain.count(".") == name.count("."):
                 return True
     return False
+
+
+def _site(name: str) -> str:
+    parts = [part for part in name.lower().strip(".").split(".") if part]
+    if name.startswith("*."):
+        parts = parts[1:]
+    return ".".join(parts[-2:]) if len(parts) >= 2 else ".".join(parts)
+
+
+def name_matches_family(names: list[str], domain: str) -> bool:
+    site = _site(domain)
+    if not site:
+        return False
+    for name in names:
+        if _site(name) == site:
+            return True
+    return False
+
+
+def verify_peer(names: list[str], domain: str, allow_family: bool = False) -> bool:
+    if name_matches(names, domain):
+        return True
+    return bool(allow_family) and name_matches_family(names, domain)

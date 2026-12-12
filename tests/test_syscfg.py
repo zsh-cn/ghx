@@ -80,5 +80,60 @@ class HostsRoundTripTest(unittest.TestCase):
         self.assertEqual(self.hosts.read_text("utf-8"), ORIGINAL)
 
 
+class DnsScriptTest(unittest.TestCase):
+    def test_apply_points_to_loopback_with_backup(self) -> None:
+        snapshot = [{"index": 4, "dhcp": True, "servers": ["192.168.1.1"]}]
+        script = syscfg._set_dns_script(snapshot, ("127.0.0.1", "223.5.5.5"))
+        self.assertIn("InterfaceIndex 4", script)
+        self.assertIn("'127.0.0.1'", script)
+        self.assertIn("'223.5.5.5'", script)
+
+    def test_restore_uses_original_servers_or_reset(self) -> None:
+        snapshot = [
+            {"index": 4, "dhcp": True, "servers": ["192.168.1.1"]},
+            {"index": 18, "dhcp": True, "servers": []},
+        ]
+        script = syscfg._set_dns_script(snapshot, None)
+        self.assertIn("'192.168.1.1'", script)
+        self.assertIn("InterfaceIndex 18 -ResetServerAddresses", script)
+        self.assertNotIn("127.0.0.1", script)
+
+    def test_snapshot_parses_powershell_json(self) -> None:
+        payload = (
+            '[{"InterfaceIndex":4,"DHCPEnabled":true,"DNSServerSearchOrder":["192.168.1.1"]},'
+            '{"InterfaceIndex":9,"DHCPEnabled":true,"DNSServerSearchOrder":null}]'
+        )
+        with mock.patch.object(syscfg, "_run_powershell", return_value=(True, payload)):
+            snapshot = syscfg.dns_snapshot()
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot[0]["index"], 4)
+        self.assertEqual(snapshot[0]["servers"], ["192.168.1.1"])
+        self.assertEqual(snapshot[1]["servers"], [])
+
+    def test_snapshot_reports_failure(self) -> None:
+        with mock.patch.object(syscfg, "_run_powershell", return_value=(False, "")):
+            self.assertIsNone(syscfg.dns_snapshot())
+        with mock.patch.object(syscfg, "_run_powershell", return_value=(True, "")):
+            self.assertEqual(syscfg.dns_snapshot(), [])
+
+    def test_apply_and_restore_call_flush_only_on_success(self) -> None:
+        snapshot = [{"index": 4, "dhcp": True, "servers": ["192.168.1.1"]}]
+        with mock.patch.object(syscfg, "_run_powershell", return_value=(True, "")), mock.patch.object(
+            syscfg, "flush_dns"
+        ) as flush:
+            self.assertTrue(syscfg.dns_apply(snapshot))
+            flush.assert_called_once()
+        with mock.patch.object(syscfg, "_run_powershell", return_value=(False, "")), mock.patch.object(
+            syscfg, "flush_dns"
+        ) as flush:
+            self.assertFalse(syscfg.dns_apply(snapshot))
+            flush.assert_not_called()
+
+    def test_empty_snapshot_is_not_applied(self) -> None:
+        self.assertFalse(syscfg.dns_apply([]))
+        self.assertFalse(syscfg.dns_restore([]))
+
+
 if __name__ == "__main__":
     unittest.main()

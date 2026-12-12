@@ -1,424 +1,45 @@
 from __future__ import annotations
-import asyncio
 import contextlib
 import ctypes
-import itertools
+import os
 import queue
 import sys
-import threading
 import time
 import tkinter as tk
 import webbrowser
 from tkinter import messagebox, ttk
 import config
+import dialogs
 import logfile
+import settings as settings_mod
 import syscfg
-from certs import CertService
-from resolver import DomainResolver
-from server import GhxServer, PortBusy
-from store import Endpoints, Usage
-from tray import Tray, icon_file, lock_window, set_window_icon
+from engine import Engine, recover_from_state
+from projects import Projects
+from store import Usage
+from tray import Tray, icon_file, lock_window, raise_window, set_window_icon
+from ui_theme import (
+    BOOST_HOVER,
+    BOOST_STYLE,
+    LIGHT_THEME,
+    LOCKED_STATES,
+    MODE_TEXT,
+    NATIVE_THEMES,
+    TRAY_TIPS,
+    TRAY_TOGGLE,
+    detect_dark,
+    enable_dpi_awareness,
+    format_bytes,
+    format_duration,
+    font as _font,
+    headline as _headline,
+    num_font as _num_font,
+    theme_of,
+)
 APP_TITLE = "GHX"
-APP_VERSION = "v4"
+APP_VERSION = f"v{config.VERSION.lstrip('v')}"
 REPO_URL = "https://github.com/zsh-cn/ghx"
 REPO_PREFIX = "GitHub:"
-CORE_WARMUP_TIMEOUT = 12.0
 STOP_WATCHDOG_MS = 12000
-PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-LIGHT_THEME: dict = {
-    "bg": "#f4f5f7",
-    "card": "#ffffff",
-    "fg": "#111827",
-    "muted": "#6b7280",
-    "border": "#d7dce4",
-    "link": "#2563eb",
-    "link_hover": "#1d4ed8",
-    "focus": "#2563eb",
-    "spinner": "#4b5563",
-    "boost": {
-        "idle": {"halo": "#eff6ff", "ring": "#dbeafe"},
-        "starting": {"halo": "#fffbeb", "ring": "#fde68a"},
-        "running": {"halo": "#ecfdf5", "ring": "#a7f3d0"},
-        "stopping": {"halo": "#f9fafb", "ring": "#e5e7eb"},
-        "error": {"halo": "#fef2f2", "ring": "#fecaca"},
-    },
-    "notice": {
-        "warn": ("#fef3c7", "#92400e", "#f59e0b"),
-        "error": ("#fef2f2", "#991b1b", "#f87171"),
-        "info": ("#eff6ff", "#1e40af", "#93c5fd"),
-    },
-}
-DARK_THEME: dict = {
-    "bg": "#1b1d21",
-    "card": "#24272c",
-    "fg": "#e6e8eb",
-    "muted": "#9aa3ad",
-    "border": "#3a3f46",
-    "link": "#60a5fa",
-    "link_hover": "#93c5fd",
-    "focus": "#60a5fa",
-    "spinner": "#9aa3ad",
-    "boost": {
-        "idle": {"halo": "#182338", "ring": "#1d3a5c"},
-        "starting": {"halo": "#2a2110", "ring": "#4a3512"},
-        "running": {"halo": "#10241c", "ring": "#123b2c"},
-        "stopping": {"halo": "#202329", "ring": "#343841"},
-        "error": {"halo": "#2a1618", "ring": "#4a1f22"},
-    },
-    "notice": {
-        "warn": ("#2b2113", "#fbbf24", "#a16207"),
-        "error": ("#2b1618", "#fca5a5", "#b91c1c"),
-        "info": ("#152238", "#93c5fd", "#2563eb"),
-    },
-}
-BOOST_STYLE: dict[str, dict[str, str]] = {
-    "idle": {
-        "disc": "#2563eb", "sub_fg": "#eff6ff",
-        "title": "一键加速", "sub": "点击启动",
-    },
-    "starting": {
-        "disc": "#b45309", "sub_fg": "#ffffff",
-        "title": "启动中", "sub": "正在优选 IP",
-    },
-    "running": {
-        "disc": "#047857", "sub_fg": "#d1fae5",
-        "title": "停止加速", "sub": "启动成功",
-    },
-    "stopping": {
-        "disc": "#6b7280", "sub_fg": "#ffffff",
-        "title": "停止中", "sub": "正在恢复设置",
-    },
-    "error": {
-        "disc": "#dc2626", "sub_fg": "#ffffff",
-        "title": "重试", "sub": "启动失败",
-    },
-}
-BOOST_HOVER = {"idle": "#1d4ed8", "running": "#065f46", "error": "#b91c1c"}
-TRAY_TIPS = {
-    "idle": "未加速",
-    "starting": "正在启动",
-    "running": "加速中",
-    "stopping": "正在停止",
-    "error": "启动失败",
-}
-TRAY_TOGGLE = {
-    "idle": ("启动加速", True),
-    "starting": ("正在启动…", False),
-    "running": ("停止加速", True),
-    "stopping": ("正在停止…", False),
-    "error": ("重新启动", True),
-}
-MODE_TEXT = {"hosts": "hosts 模式", "pac": "PAC 模式"}
-LOCKED_STATES = ("starting", "stopping")
-_RUNNER_UID = itertools.count(1)
-
-
-def detect_dark() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PERSONALIZE_KEY) as key:
-            return int(winreg.QueryValueEx(key, "AppsUseLightTheme")[0] or 1) == 0
-    except (OSError, ValueError):
-        return False
-
-
-def theme_of(dark: bool) -> dict:
-    return DARK_THEME if dark else LIGHT_THEME
-
-
-def _font() -> tuple[str, int]:
-    return ("Microsoft YaHei UI", 10) if sys.platform == "win32" else ("Helvetica", 10)
-
-
-def _num_font(size: int, weight: str = "normal") -> tuple[str, int, str]:
-    return ("Consolas", size, weight) if sys.platform == "win32" else ("Courier New", size, weight)
-
-
-def _headline(text: str) -> str:
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if line:
-            return line
-    return "未知错误"
-
-
-def format_bytes(size: int) -> str:
-    value = float(max(0, int(size)))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
-        value /= 1024
-    return f"{value:.0f} B"
-
-
-def format_duration(seconds: float) -> str:
-    total = max(0, int(seconds))
-    hours, rest = divmod(total, 3600)
-    minutes, secs = divmod(rest, 60)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-
-
-def _enable_dpi_awareness() -> None:
-    if sys.platform != "win32":
-        return
-    try:
-        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
-            return
-    except Exception:
-        pass
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return
-    except Exception:
-        pass
-    with contextlib.suppress(Exception):
-        ctypes.windll.user32.SetProcessDPIAware()
-
-
-class Engine(threading.Thread):
-
-    def __init__(self, bus: queue.Queue) -> None:
-        super().__init__(daemon=True, name="ghx-engine")
-        self.bus = bus
-        self.uid = next(_RUNNER_UID)
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.server: GhxServer | None = None
-        self.resolver: DomainResolver | None = None
-        self.certs: CertService | None = None
-        self.domain_set = config.DomainSet()
-        self.ports: dict[str, int] = {}
-        self._stop_event: asyncio.Event | None = None
-        self._stop_requested = False
-        self._stopped = False
-        self.mode = ""
-        self._override: str | None = None
-        self._sslverify: str | None = None
-        self._sslverify_changed = False
-        self._pac_snapshot: dict | None = None
-        self._git_proxy: dict | None = None
-
-    def run(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
-        try:
-            self.loop.run_until_complete(self._main())
-        except Exception as exc:
-            if not self._stopped:
-                self.bus.put(("proxy_state", ("error", str(exc), self.uid)))
-        finally:
-            self._drain_tasks()
-            self.loop.close()
-
-    def _drain_tasks(self) -> None:
-        pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        with contextlib.suppress(Exception):
-            self.loop.run_until_complete(self.loop.shutdown_asyncgens())
-
-    async def _main(self) -> None:
-        config.HOME_DIR.mkdir(parents=True, exist_ok=True)
-        logfile.write(f"=== 开始加速（{APP_TITLE} {APP_VERSION}）===")
-        self.certs = CertService(self.domain_set)
-        await asyncio.to_thread(self.certs.ensure_ca)
-        await asyncio.to_thread(self.certs.prewarm)
-        await asyncio.to_thread(self.certs.server_context)
-        await asyncio.to_thread(self.certs.install_trust)
-        if self._stop_requested:
-            await self._cleanup()
-            return
-        self.mode = "hosts" if syscfg.can_write_hosts() else "pac"
-        logfile.write(f"接管模式：{self.mode}")
-        self.resolver = DomainResolver(
-            Endpoints(), domain_set=self.domain_set, log=self._log, on_update=self._on_update
-        )
-        self.server = GhxServer(
-            self.resolver, self.certs, self.domain_set, log=self._log
-        )
-        self.ports = await self._start_server()
-        logfile.write(f"监听端口：{self.ports}")
-        self._stop_event = asyncio.Event()
-        if self._stop_requested:
-            self._stop_event.set()
-        self.bus.put(("proxy_state", ("listening", self.ports, self.uid)))
-        await asyncio.to_thread(self._take_over)
-        if self.mode == "pac":
-            await self.server.drop_hosts_ports()
-            self.ports = dict(self.server.ports)
-            with contextlib.suppress(Exception):
-                syscfg.save_state(self._state_payload())
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                self.resolver.test_speed(
-                    list(config.CORE_DOMAINS), progress=self._progress
-                ),
-                timeout=CORE_WARMUP_TIMEOUT,
-            )
-        self.bus.put(("proxy_state", ("running", self.ports, self.uid)))
-        if not self._stop_requested:
-            self.resolver.start_auto_refresh()
-            self._spawn(self._warm_rest())
-        await self._stop_event.wait()
-        await self._cleanup()
-
-    async def _start_server(self) -> dict[str, int]:
-        if self.mode != "hosts":
-            return await self.server.start(proxy_only=True)
-        try:
-            ports = await self.server.start(strict=True)
-        except PortBusy as exc:
-            logfile.write(f"{exc}；改用 PAC 模式")
-            self.mode = "pac"
-            ports = await self.server.start(proxy_only=True)
-            self.bus.put(("notice", ("https_busy", str(exc), self.uid)))
-            return ports
-        if "ssh" in self.server.skipped:
-            self.bus.put(("notice", ("ssh_skipped", str(config.SSH_PORT_BASE), self.uid)))
-        return ports
-
-    def _spawn(self, coro) -> None:
-        task = asyncio.create_task(coro)
-        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
-
-    async def _warm_rest(self) -> None:
-        if self.resolver is None:
-            return
-        rest = [host for host in config.HOSTS_DOMAINS if host not in config.CORE_DOMAINS]
-        with contextlib.suppress(Exception):
-            await self.resolver.test_speed(rest)
-
-    def _progress(self, done: int, total: int) -> None:
-        self.bus.put(("warmup", (done, total, self.uid)))
-
-    def _log(self, message: str) -> None:
-        logfile.write(message)
-        self.bus.put(("log", message))
-
-    def _on_update(self, host: str, ips: list[str]) -> None:
-        self.bus.put(("resolved", (host, len(ips))))
-
-    def _state_payload(self) -> dict:
-        return {
-            "mode": self.mode,
-            "ports": dict(self.ports),
-            "override": self._override,
-            "pac": self._pac_snapshot,
-            "git_proxy": self._git_proxy,
-            "sslverify": self._sslverify,
-            "sslverify_changed": self._sslverify_changed,
-        }
-
-    def _take_over(self) -> None:
-        self._override = None
-        self._pac_snapshot = None
-        self._git_proxy = None
-        if self.mode == "hosts":
-            self._override = syscfg.proxy_override_get()
-            syscfg.save_state(self._state_payload())
-            if not syscfg.proxy_override_add(list(self.domain_set.patterns)):
-                logfile.write("写进系统代理例外失败，hosts 模式继续")
-            try:
-                syscfg.apply_hosts(config.HOSTS_DOMAINS, self.domain_set)
-            except syscfg.HostsError as exc:
-                logfile.write(f"hosts 写入失败，改用 PAC：{exc}")
-                self.mode = "pac"
-                self.bus.put(("notice", ("hosts_fallback", str(exc), self.uid)))
-            else:
-                if syscfg.git_available():
-                    self._sslverify = syscfg.git_sslverify()
-                    self._sslverify_changed = True
-                    syscfg.save_state(self._state_payload())
-                    syscfg.set_git_sslverify("false")
-        if self.mode == "pac":
-            self._pac_snapshot = syscfg.proxy_snapshot()
-            if self._override is not None:
-                syscfg.proxy_override_set(self._override)
-                self._override = None
-            if syscfg.git_available():
-                self._git_proxy = syscfg.git_proxy_snapshot()
-            syscfg.save_state(self._state_payload())
-            pac_url = f"http://127.0.0.1:{self.ports['proxy']}{config.PAC_PATH}"
-            if not syscfg.enable_pac(pac_url):
-                logfile.write("系统代理写入失败，PAC 未生效")
-            if self._git_proxy is not None:
-                syscfg.git_proxy_apply(self.ports["proxy"])
-        self.bus.put(("mode", (self.mode, self.uid)))
-
-    def _restore(self) -> None:
-        with contextlib.suppress(Exception):
-            syscfg.restore_hosts()
-        if self._override is not None:
-            with contextlib.suppress(Exception):
-                syscfg.proxy_override_set(self._override)
-            self._override = None
-        if self._pac_snapshot:
-            with contextlib.suppress(Exception):
-                syscfg.restore_auto_config(self._pac_snapshot)
-            self._pac_snapshot = None
-        if self._git_proxy:
-            with contextlib.suppress(Exception):
-                syscfg.git_proxy_restore(self._git_proxy)
-            self._git_proxy = None
-        if self._sslverify_changed and syscfg.git_available():
-            with contextlib.suppress(Exception):
-                syscfg.set_git_sslverify(self._sslverify)
-            self._sslverify_changed = False
-        with contextlib.suppress(Exception):
-            syscfg.clear_state()
-        logfile.write("已还原系统设置")
-
-    async def _cleanup(self) -> None:
-        logfile.write("=== 停止加速 ===")
-        if self.resolver is not None:
-            with contextlib.suppress(Exception):
-                self.resolver.shutdown()
-        if self.server is not None:
-            with contextlib.suppress(Exception):
-                await self.server.stop()
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(self._restore)
-        self._stopped = True
-        self.bus.put(("proxy_state", ("stopped", "", self.uid)))
-
-    def stop(self) -> None:
-        self._stop_requested = True
-        loop = self.loop
-        if loop is None or loop.is_closed():
-            return
-        event = self._stop_event
-        if event is None or not event.is_set():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._wake)
-
-    def _wake(self) -> None:
-        if self._stop_event is not None:
-            self._stop_event.set()
-
-
-def recover_from_state() -> bool:
-    state = syscfg.load_state()
-    if state is None:
-        return syscfg.restore_hosts()
-    if syscfg.pid_alive(int(state.get("pid") or 0)):
-        return False
-    override = state.get("override")
-    if override is not None:
-        syscfg.proxy_override_set(str(override))
-    pac = state.get("pac")
-    if isinstance(pac, dict) and pac:
-        syscfg.restore_auto_config(pac)
-    git_proxy = state.get("git_proxy")
-    if isinstance(git_proxy, dict) and git_proxy:
-        syscfg.git_proxy_restore(git_proxy)
-    if state.get("sslverify_changed") and syscfg.git_available():
-        syscfg.set_git_sslverify(state.get("sslverify"))
-    syscfg.restore_hosts()
-    syscfg.clear_state()
-    return True
 
 
 class GhxApp(tk.Tk):
@@ -428,11 +49,14 @@ class GhxApp(tk.Tk):
         self.title(APP_TITLE)
         self._ui_scale = self._apply_scaling()
         self.resizable(False, False)
+        self.settings = settings_mod.load().apply()
+        self.projects = Projects()
         self.bus: queue.Queue = queue.Queue()
         self.engine: Engine | None = None
         self._boost_state = "idle"
         self._boost_pending = False
         self._boost_hover = False
+        self._restart_wanted = False
         self._sub_text: str | None = None
         self._started_at: float | None = None
         self._uptime = 0.0
@@ -445,6 +69,8 @@ class GhxApp(tk.Tk):
         self._autostart = syscfg.autostart_enabled()
         self._dark = detect_dark()
         self._palette = theme_of(self._dark)
+        self._theme = "clam"
+        self._native = False
         self._theme_beats = 0
         self._notice_args: tuple[str, str, str, str] | None = None
         self._has_focus = False
@@ -457,12 +83,15 @@ class GhxApp(tk.Tk):
         self._usage_server: object | None = None
         self._tray: Tray | None = None
         self._tray_hidden = False
-        self._tray_hint = False
+        self._tray_hint = self.settings.tray_hint_shown
         self._setup_style()
+        self._build_menubar()
         self._build_header()
         self._build_banner()
         self._build_body()
         self.after(80, self._drain)
+        if self.settings.auto_accelerate:
+            self.after(900, self._auto_accelerate)
         self.after(1000, self._tick)
         self.after(300, self._check_stale)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -492,7 +121,7 @@ class GhxApp(tk.Tk):
     def _fit_window(self) -> None:
         self.update_idletasks()
         width = max(int(round(480 * self._ui_scale)), self.winfo_reqwidth())
-        height = max(int(round(580 * self._ui_scale)), self.winfo_reqheight())
+        height = max(int(round(600 * self._ui_scale)), self.winfo_reqheight())
         with contextlib.suppress(tk.TclError):
             self.maxsize(width, height)
             self.minsize(width, height)
@@ -534,6 +163,8 @@ class GhxApp(tk.Tk):
         self._apply_dark_titlebar(self._dark, remap=True)
 
     def _watch_theme(self) -> None:
+        if self._native:
+            return
         try:
             dark = detect_dark()
         except Exception:
@@ -557,81 +188,118 @@ class GhxApp(tk.Tk):
         if self._notice_args is not None and self._banner_visible:
             self._show_notice(*self._notice_args)
 
+    def _system_bg(self) -> str:
+        try:
+            value = str(self.cget("background"))
+        except tk.TclError:
+            return LIGHT_THEME["bg"]
+        return value or LIGHT_THEME["bg"]
+
+    def _pick_theme(self, style: ttk.Style) -> tuple[str, bool]:
+        try:
+            available = set(style.theme_names())
+        except tk.TclError:
+            return "", False
+        for name in NATIVE_THEMES:
+            if name in available:
+                return name, True
+        return ("clam" if "clam" in available else "", False)
+
+    def _native_palette(self) -> dict:
+        palette = dict(theme_of(False))
+        bg = self._system_bg()
+        palette["bg"] = bg
+        palette["card"] = bg
+        palette["border"] = "#b3b8bf"
+        return palette
+
     def _setup_style(self) -> None:
         style = ttk.Style(self)
-        with contextlib.suppress(tk.TclError):
-            style.theme_use("clam")
+        theme, native = self._pick_theme(style)
+        if theme:
+            with contextlib.suppress(tk.TclError):
+                style.theme_use(theme)
+        self._theme = theme
+        self._native = native
+        if native:
+            self._dark = False
+            self._palette = self._native_palette()
+        palette = self._palette
         family, size = _font()
         self.option_add("*Font", (family, size))
-        self.configure(background=self._palette["bg"])
-        style.configure("TFrame", background=self._palette["bg"])
-        style.configure(
-            "TLabel", background=self._palette["bg"], foreground=self._palette["fg"]
-        )
-        style.configure(
-            "Card.TLabelframe",
-            background=self._palette["card"],
-            bordercolor=self._palette["border"],
-            relief="solid",
-            borderwidth=1,
-            padding=12,
-        )
-        style.configure(
-            "Card.TLabelframe.Label",
-            background=self._palette["card"],
-            foreground=self._palette["fg"],
-            font=(family, 9),
-        )
-        style.configure("CardBody.TFrame", background=self._palette["card"])
+        self.configure(background=palette["bg"])
+        style.configure("TFrame", background=palette["bg"])
+        style.configure("TLabel", background=palette["bg"], foreground=palette["fg"])
+        if native:
+            style.configure("Card.TLabelframe", padding=12)
+            style.configure(
+                "Card.TLabelframe.Label", foreground=palette["fg"], font=(family, 9)
+            )
+        else:
+            style.configure(
+                "Card.TLabelframe",
+                background=palette["card"],
+                bordercolor=palette["border"],
+                relief="solid",
+                borderwidth=1,
+                padding=12,
+            )
+            style.configure(
+                "Card.TLabelframe.Label",
+                background=palette["card"],
+                foreground=palette["fg"],
+                font=(family, 9),
+            )
+        style.configure("CardBody.TFrame", background=palette["card"])
         style.configure(
             "Title.TLabel",
-            background=self._palette["bg"],
-            foreground=self._palette["fg"],
+            background=palette["bg"],
+            foreground=palette["fg"],
             font=(family, 16, "bold"),
         )
         style.configure(
             "Sub.TLabel",
-            background=self._palette["card"],
-            foreground=self._palette["muted"],
+            background=palette["card"],
+            foreground=palette["muted"],
             font=(family, 9),
         )
         style.configure(
             "Figure.TLabel",
-            background=self._palette["card"],
-            foreground=self._palette["fg"],
+            background=palette["card"],
+            foreground=palette["fg"],
             font=_num_font(18, "bold"),
         )
         style.configure(
             "Total.TLabel",
-            background=self._palette["card"],
-            foreground=self._palette["muted"],
+            background=palette["card"],
+            foreground=palette["muted"],
             font=_num_font(9),
         )
         style.configure(
             "Footer.TLabel",
-            background=self._palette["bg"],
-            foreground=self._palette["fg"],
+            background=palette["bg"],
+            foreground=palette["fg"],
             font=(family, 10),
         )
         style.configure(
             "Version.TLabel",
-            background=self._palette["bg"],
-            foreground=self._palette["muted"],
+            background=palette["bg"],
+            foreground=palette["muted"],
             font=(family, 9),
         )
         style.configure(
             "Link.TLabel",
-            background=self._palette["bg"],
-            foreground=self._palette["link"],
+            background=palette["bg"],
+            foreground=palette["link"],
             font=(family, 10, "underline"),
         )
         style.configure(
             "LinkHover.TLabel",
-            background=self._palette["bg"],
-            foreground=self._palette["link_hover"],
+            background=palette["bg"],
+            foreground=palette["link_hover"],
             font=(family, 10, "underline"),
         )
-        style.configure("TSeparator", background=self._palette["border"])
+        style.configure("TSeparator", background=palette["border"])
 
     def _setup_tray(self) -> None:
         tray = Tray(
@@ -639,8 +307,6 @@ class GhxApp(tk.Tk):
             on_show=self._restore_window,
             on_toggle=self._toggle_boost,
             on_quit=self._quit_from_tray,
-            on_autostart=self._toggle_autostart,
-            on_open_log=self._open_log,
         )
         self._tray = tray
         self._apply_window_icon()
@@ -651,18 +317,25 @@ class GhxApp(tk.Tk):
     def _toggle_autostart(self) -> None:
         target = not self._autostart
         if not syscfg.autostart_supported():
+            self._autostart = False
+            self._sync_autostart_var()
             self._alert(messagebox.showwarning, "暂不支持", "开机自启目前只支持 Windows。")
             return
         if not syscfg.set_autostart(target):
+            self._sync_autostart_var()
             self._alert(
                 messagebox.showwarning,
                 "设置失败",
                 "写不进开机启动项，可能被安全软件拦住了。",
             )
-            self._sync_tray()
             return
         self._autostart = syscfg.autostart_enabled()
-        self._sync_tray()
+        self._sync_autostart_var()
+
+    def _sync_autostart_var(self) -> None:
+        var = getattr(self, "_autostart_var", None)
+        if var is not None:
+            var.set(self._autostart)
 
     def _apply_window_icon(self) -> None:
         if sys.platform != "win32":
@@ -691,8 +364,6 @@ class GhxApp(tk.Tk):
             toggle_label=label,
             toggle_enabled=enabled,
             icon=icon,
-            status=status,
-            autostart=self._autostart,
         )
 
     def _on_close(self) -> None:
@@ -712,22 +383,23 @@ class GhxApp(tk.Tk):
         tray = self._tray
         if tray is not None and not self._tray_hint:
             self._tray_hint = True
+            self.settings.tray_hint_shown = True
+            settings_mod.save(self.settings)
             tray.notify(
                 "GHX 已收进托盘",
                 "加速仍在后台运行，单击托盘图标可重新打开；要退出请用托盘菜单里的「退出」。",
             )
 
     def _restore_window(self) -> None:
-        if not self._tray_hidden and self.state() != "iconic":
+        self._tray_hidden = False
+        with contextlib.suppress(tk.TclError):
+            if self.wm_state() == "iconic":
+                self.wm_state("normal")
+            self.deiconify()
+        self.update_idletasks()
+        if not raise_window(self):
             self.lift()
             self.focus_force()
-            return
-        self._tray_hidden = False
-        self.deiconify()
-        with contextlib.suppress(tk.TclError):
-            self.state("normal")
-        self.lift()
-        self.focus_force()
 
     def _quit_from_tray(self) -> None:
         if self._tray_hidden:
@@ -748,6 +420,39 @@ class GhxApp(tk.Tk):
         tray = self._tray
         if tray is not None:
             tray.close()
+
+    def _build_menubar(self) -> None:
+        menubar = tk.Menu(self)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="打开日志", command=self._open_log)
+        file_menu.add_command(label="打开配置目录", command=self._open_config_dir)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self._shutdown_app)
+        menubar.add_cascade(label="文件", menu=file_menu)
+
+        advanced = tk.Menu(menubar, tearoff=0)
+        advanced.add_command(label="加速项目…", command=self._open_projects)
+        advanced.add_command(label="加速设置…", command=self._open_settings)
+        advanced.add_command(label="运行状态…", command=self._open_status)
+        advanced.add_separator()
+        advanced.add_command(label="证书与 Hosts 工具…", command=self._open_tools)
+        self._autostart_var = tk.BooleanVar(value=self._autostart)
+        advanced.add_checkbutton(
+            label="开机自启",
+            variable=self._autostart_var,
+            command=self._toggle_autostart,
+        )
+        advanced.add_separator()
+        advanced.add_command(label="恢复默认设置", command=self._reset_settings)
+        menubar.add_cascade(label="高级", menu=advanced)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="关于", command=self._show_about)
+        menubar.add_cascade(label="帮助", menu=help_menu)
+        self.configure(menu=menubar)
+        self._menubar = menubar
+        self._advanced_menu = advanced
 
     def _build_header(self) -> None:
         bar = ttk.Frame(self, padding=(16, 12, 16, 8))
@@ -866,6 +571,14 @@ class GhxApp(tk.Tk):
         self._repo_link = link
         self._version_label = ttk.Label(footer, text=APP_VERSION, style="Version.TLabel")
         self._version_label.pack(side="top", anchor="w", pady=(2, 0))
+        self._refresh_mode_label()
+
+    def _refresh_mode_label(self) -> None:
+        label = getattr(self, "_version_label", None)
+        if label is None:
+            return
+        mode = MODE_TEXT.get(self._mode, "")
+        label.configure(text=f"{APP_VERSION} · {mode}" if mode else APP_VERSION)
 
     def _open_repo(self, _event: tk.Event | None = None) -> None:
         with contextlib.suppress(Exception):
@@ -879,6 +592,121 @@ class GhxApp(tk.Tk):
             "打不开日志",
             f"可以手动打开这个文件：\n{logfile.LOG_PATH}",
         )
+
+    def _open_config_dir(self) -> None:
+        target = config.HOME_DIR
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))
+            else:
+                webbrowser.open(target.as_uri())
+        except OSError:
+            self._alert(
+                messagebox.showwarning, "打不开目录", f"配置目录：\n{target}"
+            )
+
+    def _open_projects(self) -> None:
+        dialogs.open_projects(self)
+
+    def _open_tools(self) -> None:
+        dialogs.open_tools(self)
+
+    def _open_settings(self) -> None:
+        dialogs.open_settings(self)
+
+    def _open_status(self) -> None:
+        dialogs.open_status(self)
+
+    def _save_settings(self) -> None:
+        if not settings_mod.save(self.settings):
+            logfile.warn("设置没能写入 settings.json", category="Settings")
+        self.settings.apply()
+        self._sync_tray()
+
+    def _after_mode_change(self, old_mode: str) -> None:
+        if old_mode == self.settings.mode:
+            return
+        label = settings_mod.MODE_LABELS[self.settings.mode]
+        engine_alive = self.engine is not None and self.engine.is_alive()
+        if not engine_alive:
+            self._show_notice(
+                "info", f"加速模式已设为{label}", "下次启动加速时生效。"
+            )
+            return
+        state = self._boost_state
+        if state == "running":
+            if self._tray_hidden or self.wm_state() == "iconic":
+                self._restart_wanted = True
+                self._stop_boost()
+                self._notify_tray("加速模式已更改", f"正在按“{label}”重启加速。")
+                return
+            if messagebox.askyesno(
+                "加速模式已更改",
+                f"已切换为“{label}”。新模式需要重启加速才会生效，现在重启吗？",
+                parent=self,
+            ):
+                self._restart_wanted = True
+                self._stop_boost()
+            else:
+                self._show_notice(
+                    "info", f"加速模式已保存为{label}", "下次启动加速时按新模式运行。"
+                )
+        elif state in ("starting", "stopping"):
+            self._restart_wanted = True
+            self._set_sub_text("本轮结束后切换模式")
+        else:
+            self._show_notice(
+                "info", f"加速模式已设为{label}", "下次启动加速时生效。"
+            )
+
+    def _reset_settings(self) -> None:
+        if not messagebox.askokcancel(
+            "恢复默认设置",
+            "会把“高级 → 加速设置”里的全部选项恢复为默认值，然后写入 settings.json。继续？",
+            parent=self,
+        ):
+            return
+        self.settings = settings_mod.reset()
+        self._save_settings()
+        logfile.info("加速设置已恢复默认", category="Settings")
+        self._show_notice(
+            "info", "加速设置已恢复默认", "正在运行的加速会在下次启动时按默认设置运行。"
+        )
+
+    def _show_about(self) -> None:
+        messagebox.showinfo(
+            "关于",
+            f"{APP_TITLE} {APP_VERSION}\n"
+            f"GitHub 访问加速工具，完全在本机工作。\n\n{REPO_URL}",
+            parent=self,
+        )
+
+    def _auto_accelerate(self) -> None:
+        if self.engine is None or not self.engine.is_alive():
+            self._start_boost()
+
+    def _dialog(self, title: str, width: int, height: int) -> tk.Toplevel:
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.configure(background=self._palette["bg"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+        return dialog
+
+    def _place_dialog(
+        self, dialog: tk.Toplevel, width: int, height: int,
+        *, max_height: int | None = None,
+    ) -> None:
+        dialog.update_idletasks()
+        w = max(int(width * self._ui_scale), dialog.winfo_reqwidth())
+        h = max(int(height * self._ui_scale), dialog.winfo_reqheight())
+        if max_height is not None:
+            h = min(h, max(max_height, 320))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
+        with contextlib.suppress(tk.TclError):
+            dialog.geometry(f"{w}x{h}+{x}+{y}")
 
     def _build_boost(self, parent: ttk.Frame) -> None:
         bg = self._palette["bg"]
@@ -1111,10 +939,13 @@ class GhxApp(tk.Tk):
                 "后台线程没有在预期时间内退出，界面已复位。\n"
                 "如果仍然无法上网，请重新点一次「一键加速」再停止。",
             )
+        if self._restart_wanted:
+            self._restart_wanted = False
+            self.after(400, self._start_boost)
 
     def _alert(self, show, title: str, message: str) -> None:
         tray = self._tray
-        hidden = self._tray_hidden or self.state() == "iconic"
+        hidden = self._tray_hidden or self.wm_state() == "iconic"
         if hidden and tray is not None and tray.available:
             tray.notify(title, message)
             return
@@ -1210,12 +1041,78 @@ class GhxApp(tk.Tk):
                     " Port 443 / User git。"
                 ),
             )
+        elif kind == "mode_fallback":
+            reason = (detail or "").strip()
+            self._show_notice(
+                "warn",
+                "无法使用所选加速模式，已降级为 PAC 模式",
+                "浏览器和 git 仍然走加速；要恢复原模式，请以管理员身份运行。",
+                detail=f"原因：{reason}" if reason else "",
+            )
+        elif kind == "dns_fallback":
+            reason = (detail or "").strip() or "本机 53 端口不可用"
+            self._show_notice(
+                "warn",
+                "DNS 拦截未生效，已自动切换为 PAC 模式",
+                "浏览器和 git 仍然走加速，只是不再通过系统 DNS 接管。",
+                detail=(
+                    "DNS 拦截未生效，已自动切换为 PAC 模式\n"
+                    f"原因：{reason}\n"
+                    "常见原因：当前账号没有修改网卡 DNS 的权限，或 53 端口被其它服务占用。"
+                ),
+            )
+        elif kind == "dns_restore_failed":
+            self._show_notice(
+                "warn",
+                "系统 DNS 未能还原",
+                "已保留记录，下次启动会自动再还原一次；也可在网卡属性里把 DNS 改回「自动获取」。",
+                detail="还原网卡 DNS 失败：可能是权限不足，或被安全软件拦截。",
+            )
+        elif kind == "system_proxy_failed":
+            self._show_notice(
+                "warn",
+                "系统代理写入失败",
+                "可改用 PAC 模式，或手动把代理指向本机。",
+                detail="写不进系统代理设置（ProxyEnable / ProxyServer），请检查当前账号权限或安全软件拦截。",
+            )
+        elif kind == "dns_warning":
+            self._show_notice(
+                "warn",
+                "DNS 可用性检查未通过，已按候选地址兜底",
+                "加密 DNS 可能被拦截；工具会继续用内置地址和本地缓存尝试。",
+                detail="DNS 可用性检查未通过：所有 DNS 来源在 6 秒内都没有返回 github.com 的地址。",
+            )
+        elif kind == "proxy_hint":
+            port = (detail or "").strip() or str(config.PROXY_PORT_BASE)
+            self._show_notice(
+                "info",
+                f"仅正向代理模式：127.0.0.1:{port}",
+                "未修改系统设置；请在需要的地方手动填写这个 HTTP 代理。",
+                detail=(
+                    f"仅正向代理模式\nHTTP 代理：127.0.0.1:{port}\n"
+                    "支持 CONNECT 隧道；PAC：http://127.0.0.1:{port}/proxy.pac"
+                ).replace("{port}", port),
+            )
+        elif kind == "hosts_gap":
+            host = (detail or "").strip()
+            self._show_notice(
+                "info",
+                f"{host} 不在 hosts 名单里，已按原样直连",
+                "hosts 模式覆盖不了通配域名；需要加速它时切换到 DNS 拦截或 PAC 模式。",
+                detail=(
+                    f"{host} 属于加速范围，但 hosts 模式只能逐条写域名，\n"
+                    "像 *.github.io、*.app.github.dev 这类通配域名没法预先枚举，\n"
+                    "所以这个名字没有写进 hosts，本次按原样直连。\n"
+                    "需要完整覆盖时：高级 → 加速模式 → DNS 拦截（或 PAC 模式）。"
+                ),
+            )
 
     def _on_mode(self, payload) -> None:
         mode, uid = payload
         if self.engine is not None and uid != self.engine.uid:
             return
         self._mode = mode if mode in MODE_TEXT else ""
+        self._refresh_mode_label()
         self._sync_tray()
 
     def _on_proxy_state(self, payload) -> None:
@@ -1232,14 +1129,18 @@ class GhxApp(tk.Tk):
                 self._duration_mark = 0.0
                 self._set_boost_state("running")
                 self._refresh_usage()
+            if self._restart_wanted:
+                self._restart_wanted = False
+                self.after(60, self._stop_boost)
         elif state == "error":
             self._boost_pending = False
+            self._restart_wanted = False
             self._set_boost_state("error")
-            logfile.write(f"启动失败：{detail}")
+            logfile.write(f"启动失败：{detail}", level="Error", category="GHX")
             self._show_notice(
                 "error", "启动失败", _headline(detail), detail=detail or ""
             )
-            if self._tray_hidden or self.state() == "iconic":
+            if self._tray_hidden or self.wm_state() == "iconic":
                 self._notify_tray("启动失败", _headline(detail))
         elif state == "stopped":
             self._settle_usage()
@@ -1247,7 +1148,11 @@ class GhxApp(tk.Tk):
             self._boost_pending = False
             self._started_at = None
             self._mode = ""
+            self._refresh_mode_label()
             self._set_boost_state("idle")
+            if self._restart_wanted:
+                self._restart_wanted = False
+                self.after(220, self._start_boost)
 
     def _on_warmup(self, payload) -> None:
         done, total, uid = payload
@@ -1324,8 +1229,10 @@ class GhxApp(tk.Tk):
                 elif kind == "mode":
                     self._on_mode(payload)
                 elif kind == "tray":
-                    with contextlib.suppress(Exception):
+                    try:
                         payload()
+                    except Exception as exc:
+                        logfile.debug(f"托盘动作执行失败：{exc!r}", category="GHX")
         except queue.Empty:
             pass
         self.after(80 if busy else 250, self._drain)
@@ -1351,7 +1258,7 @@ class GhxApp(tk.Tk):
 
 
 def main() -> int:
-    _enable_dpi_awareness()
+    enable_dpi_awareness()
     selftest = "--selftest" in sys.argv
     if not selftest and not syscfg.acquire_single_instance():
         root = tk.Tk()

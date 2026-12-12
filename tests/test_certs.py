@@ -37,6 +37,58 @@ class NameMatchTest(unittest.TestCase):
         self.assertEqual(certs.cert_names({}), [])
 
 
+class PickNameTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.service = certs.CertService(config.DomainSet())
+
+    def test_wildcard_covers_one_label(self) -> None:
+        self.assertEqual(self.service._pick_name("a.github.com"), "*.github.com")
+
+    def test_deep_subdomain_is_not_covered_by_shallow_wildcard(self) -> None:
+        self.assertEqual(self.service._pick_name("a.b.github.com"), certs.FALLBACK_NAME)
+
+    def test_multi_label_wildcard_is_honoured(self) -> None:
+        self.assertEqual(
+            self.service._pick_name("x-8080.app.github.dev"), "*.app.github.dev"
+        )
+        self.assertEqual(
+            self.service._pick_name("api.githubcopilot.com"), "api.githubcopilot.com"
+        )
+
+    def test_exact_host_is_kept(self) -> None:
+        self.assertEqual(self.service._pick_name("gist.github.com"), "gist.github.com")
+        self.assertEqual(
+            self.service._pick_name("pipelines.actions.githubusercontent.com"),
+            "pipelines.actions.githubusercontent.com",
+        )
+
+
+class CertFamilyTest(unittest.TestCase):
+    def test_same_site_is_accepted_when_relaxed(self) -> None:
+        self.assertTrue(
+            certs.verify_peer(["*.githubusercontent.com"], "raw.githubusercontent.com", True)
+        )
+        self.assertTrue(certs.verify_peer(["*.github.io"], "someone.github.io", True))
+
+    def test_other_site_is_still_rejected(self) -> None:
+        self.assertFalse(
+            certs.verify_peer(["evil.example"], "raw.githubusercontent.com", True)
+        )
+        self.assertFalse(
+            certs.verify_peer(
+                ["*.githubusercontent.com"], "a.raw.githubusercontent.com", False
+            )
+        )
+        self.assertTrue(
+            certs.verify_peer(
+                ["*.githubusercontent.com"], "a.raw.githubusercontent.com", True
+            )
+        )
+
+    def test_exact_name_wins_even_without_relax(self) -> None:
+        self.assertTrue(certs.verify_peer(["gist.github.com"], "gist.github.com", False))
+
+
 class SafeNameTest(unittest.TestCase):
     def test_wildcard_is_flattened(self) -> None:
         self.assertEqual(certs._safe_name("*.github.com"), "wildcard.github.com")

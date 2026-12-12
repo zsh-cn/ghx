@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import unittest
 
 import config
+import server
 from server import GhxServer, ProxyError, Request, Response
 
 
@@ -81,6 +83,39 @@ class RequestParsingTest(unittest.TestCase):
             b"Content-Length: 5\r\nContent-Length: 5\r\n\r\n"
         )
         self.assertEqual(Request.parse(head).body_framing, ("length", 5))
+
+
+class HostsGapTest(unittest.TestCase):
+    def _server(self) -> GhxServer:
+        return GhxServer(None, None, config.DomainSet(), log=lambda *_a, **_kw: None)
+
+    def test_gap_is_reported_once(self) -> None:
+        server = self._server()
+        server.gap_watch = True
+        server.known_hosts = frozenset(("github.com",))
+        seen: list[str] = []
+        server.on_hosts_gap = seen.append
+        server._report_gap("some-user.github.io")
+        server._report_gap("some-user.github.io")
+        self.assertEqual(seen, ["some-user.github.io"])
+
+    def test_known_host_and_out_of_scope_are_not_reported(self) -> None:
+        server = self._server()
+        server.gap_watch = True
+        server.known_hosts = frozenset(("github.com",))
+        seen: list[str] = []
+        server.on_hosts_gap = seen.append
+        server._report_gap("github.com")
+        server._report_gap("example.com")
+        self.assertEqual(seen, [])
+
+    def test_disabled_when_not_in_hosts_mode(self) -> None:
+        server = self._server()
+        server.gap_watch = False
+        seen: list[str] = []
+        server.on_hosts_gap = seen.append
+        server._report_gap("some-user.github.io")
+        self.assertEqual(seen, [])
 
     def test_missing_request_line_is_bad_request(self) -> None:
         with self.assertRaises(ProxyError):
@@ -257,6 +292,18 @@ class ProxyEndToEndTest(unittest.IsolatedAsyncioTestCase):
         data = await self._send(raw)
         self.assertTrue(data.endswith(b"got:payload"))
 
+    async def test_expect_continue_is_answered_before_body(self) -> None:
+        body = b"payload"
+        raw = (
+            f"POST http://test.local:{self.up_port}/echo HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\n"
+            f"Content-Length: {len(body)}\r\nExpect: 100-continue\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode() + body
+        data = await self._send(raw)
+        self.assertIn(b"100 Continue", data)
+        self.assertTrue(data.endswith(b"got:payload"))
+
     async def test_websocket_upgrade_is_tunnelled(self) -> None:
         reader, writer = await asyncio.open_connection("127.0.0.1", self.proxy_port)
         try:
@@ -304,6 +351,73 @@ class ProxyEndToEndTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"431", data.split(b"\r\n", 1)[0])
 
 
+class _FlakyUpstream:
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.server: asyncio.AbstractServer | None = None
+
+    async def start(self) -> int:
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        return self.server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            with contextlib.suppress(Exception):
+                await self.server.wait_closed()
+
+    async def _handle(self, reader, writer) -> None:
+        self.count += 1
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            if self.count == 1:
+                return
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nretried"
+            )
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+class RetryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.upstream = _FlakyUpstream()
+        self.up_port = await self.upstream.start()
+        self.server, _resolver = _make_server()
+        self.ports = await self.server.start(proxy_only=True)
+
+    async def asyncTearDown(self) -> None:
+        await self.server.stop()
+        await self.upstream.stop()
+
+    async def test_idempotent_request_is_retried_on_fresh_connection(self) -> None:
+        raw = (
+            f"GET http://test.local:{self.up_port}/retry HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.ports["proxy"]
+        )
+        try:
+            writer.write(raw)
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"))
+        self.assertTrue(data.endswith(b"retried"))
+        self.assertEqual(self.upstream.count, 2)
+        self.assertEqual(self.server.stats.retries, 1)
+
+
 class PacTextTest(unittest.TestCase):
     def test_patterns_become_sh_exp_match(self) -> None:
         server, _ = _make_server()
@@ -316,3 +430,77 @@ class PacTextTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HttpToHttpsTest(unittest.TestCase):
+
+    def _request(self) -> "server.Request":
+        head = b"GET /owner/repo/info/refs HTTP/1.1\r\nHost: github.com\r\n\r\n"
+        return server.Request.parse(head, default_scheme="http", default_port=80)
+
+    def setUp(self) -> None:
+        self._old = config.HTTP_TO_HTTPS
+        self.domain_set = config.DomainSet({"github.com": config.DomainConfig()})
+
+    def tearDown(self) -> None:
+        config.HTTP_TO_HTTPS = self._old
+
+    def test_upgrade_when_enabled(self) -> None:
+        config.HTTP_TO_HTTPS = True
+        request = self._request()
+        self.assertTrue(server.upgrade_to_https(request, self.domain_set))
+        self.assertEqual(request.scheme, "https")
+        self.assertEqual(request.port, 443)
+
+    def test_no_upgrade_when_disabled(self) -> None:
+        config.HTTP_TO_HTTPS = False
+        request = self._request()
+        self.assertFalse(server.upgrade_to_https(request, self.domain_set))
+        self.assertEqual(request.scheme, "http")
+
+    def test_out_of_scope_domain_untouched(self) -> None:
+        config.HTTP_TO_HTTPS = True
+        head = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        request = server.Request.parse(head, default_scheme="http", default_port=80)
+        self.assertFalse(server.upgrade_to_https(request, self.domain_set))
+        self.assertEqual(request.scheme, "http")
+
+    def test_https_request_untouched(self) -> None:
+        config.HTTP_TO_HTTPS = True
+        head = b"GET / HTTP/1.1\r\nHost: github.com\r\n\r\n"
+        request = server.Request.parse(head, default_scheme="https", default_port=443)
+        self.assertFalse(server.upgrade_to_https(request, self.domain_set))
+        self.assertEqual(request.scheme, "https")
+
+
+class ProxyPortPickTest(unittest.TestCase):
+    def _ghx(self) -> "GhxServer":
+        ghx = GhxServer.__new__(GhxServer)
+        ghx._log = lambda *_a, **_k: None
+        return ghx
+
+    def test_fixed_port_wins_when_free(self) -> None:
+        old = (config.PROXY_PORT, config.PROXY_PORT_BASE)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                free = probe.getsockname()[1]
+            config.PROXY_PORT = free
+            port = self._ghx()._pick_proxy_port(set())
+            self.assertEqual(port, free)
+        finally:
+            config.PROXY_PORT, config.PROXY_PORT_BASE = old
+
+    def test_busy_fixed_port_falls_back(self) -> None:
+        old = (config.PROXY_PORT, config.PROXY_PORT_BASE)
+        try:
+            config.PROXY_PORT_BASE = 39457
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+                busy.bind(("127.0.0.1", 0))
+                busy.listen(1)
+                taken = busy.getsockname()[1]
+                config.PROXY_PORT = taken
+                port = self._ghx()._pick_proxy_port(set())
+                self.assertNotEqual(port, taken)
+        finally:
+            config.PROXY_PORT, config.PROXY_PORT_BASE = old

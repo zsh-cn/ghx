@@ -46,6 +46,7 @@ if _IS_WIN:
     MF_SEPARATOR = 0x0800
     MF_GRAYED = 0x0001
     MF_CHECKED = 0x0008
+    MF_POPUP = 0x0010
 
     TPM_RIGHTBUTTON = 0x0002
     TPM_RETURNCMD = 0x0100
@@ -69,6 +70,10 @@ if _IS_WIN:
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
     SWP_FRAMECHANGED = 0x0020
+
+    SW_RESTORE = 9
+    HWND_TOPMOST = HANDLE(-1)
+    HWND_NOTOPMOST = HANDLE(-2)
 
     SM_CXSMICON = 49
     SM_CYSMICON = 50
@@ -181,6 +186,20 @@ if _IS_WIN:
     user32.DestroyMenu.restype = ctypes.c_bool
     user32.SetForegroundWindow.argtypes = (HANDLE,)
     user32.SetForegroundWindow.restype = ctypes.c_bool
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = HANDLE
+    user32.GetWindowThreadProcessId.argtypes = (HANDLE, ctypes.POINTER(DWORD))
+    user32.GetWindowThreadProcessId.restype = DWORD
+    user32.AttachThreadInput.argtypes = (DWORD, DWORD, ctypes.c_bool)
+    user32.AttachThreadInput.restype = ctypes.c_bool
+    user32.SetActiveWindow.argtypes = (HANDLE,)
+    user32.SetActiveWindow.restype = HANDLE
+    user32.BringWindowToTop.argtypes = (HANDLE,)
+    user32.BringWindowToTop.restype = ctypes.c_bool
+    user32.IsIconic.argtypes = (HANDLE,)
+    user32.IsIconic.restype = ctypes.c_bool
+    user32.ShowWindow.argtypes = (HANDLE, ctypes.c_int)
+    user32.ShowWindow.restype = ctypes.c_bool
     user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
     user32.GetCursorPos.restype = ctypes.c_bool
     user32.SendMessageW.argtypes = (HANDLE, UINT, UINT, ctypes.c_ssize_t)
@@ -220,9 +239,6 @@ _ICON_ID = 1
 _MENU_SHOW = 1
 _MENU_TOGGLE = 2
 _MENU_QUIT = 3
-_MENU_AUTOSTART = 4
-_MENU_OPEN_LOG = 5
-_MENU_STATUS = 9
 
 
 def _inside_polygon(x: float, y: float, polygon) -> bool:
@@ -408,6 +424,53 @@ def lock_window(widget) -> bool:
         return False
 
 
+def raise_window(widget) -> bool:
+    """把窗口带到前台并激活，即使它只是缩在任务栏里、不在最前。
+
+    Windows 只允许“最近收到用户输入的线程”设置前台窗口，托盘点击
+    发生在托盘线程、主窗口却属于主线程，直接 SetForegroundWindow 会被
+    系统静默拒绝。这里先把当前线程挂到前台窗口所属线程上借来权限，
+    抬升完成后再解除挂接。
+    """
+    if not _IS_WIN:
+        return False
+    try:
+        hwnd = int(widget.wm_frame(), 16)
+    except Exception:
+        return False
+    if not hwnd:
+        return False
+    try:
+        target = HANDLE(hwnd)
+        current = kernel32.GetCurrentThreadId()
+        own_thread = user32.GetWindowThreadProcessId(target, None)
+        foreground = user32.GetForegroundWindow()
+        fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        attached = False
+        if fg_thread and fg_thread not in (current, own_thread):
+            attached = bool(user32.AttachThreadInput(current, fg_thread, True))
+        try:
+            if user32.IsIconic(target):
+                user32.ShowWindow(target, SW_RESTORE)
+            user32.BringWindowToTop(target)
+            user32.SetForegroundWindow(target)
+            user32.SetActiveWindow(target)
+        finally:
+            if attached:
+                user32.AttachThreadInput(current, fg_thread, False)
+        user32.SetWindowPos(
+            target, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )
+        user32.SetWindowPos(
+            target, HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )
+        return True
+    except Exception:
+        return False
+
+
 class Tray:
 
     def __init__(
@@ -416,15 +479,11 @@ class Tray:
         on_show: Callable[[], None],
         on_toggle: Callable[[], None],
         on_quit: Callable[[], None],
-        on_autostart: Callable[[], None] | None = None,
-        on_open_log: Callable[[], None] | None = None,
     ) -> None:
         self._post = post
         self._on_show = on_show
         self._on_toggle = on_toggle
         self._on_quit = on_quit
-        self._on_autostart = on_autostart
-        self._on_open_log = on_open_log
         self.available = False
         self.icon_path = ""
         self._hwnd = 0
@@ -436,9 +495,6 @@ class Tray:
         self._tooltip = "GHX"
         self._toggle_label = "启动加速"
         self._toggle_enabled = True
-        self._status = "未加速"
-        self._autostart = False
-        self._autostart_enabled = on_autostart is not None
         self._current_icon = "idle"
         self._lock = threading.Lock()
         self._ready = threading.Event()
@@ -524,8 +580,6 @@ class Tray:
         toggle_label: str | None = None,
         toggle_enabled: bool | None = None,
         icon: str | None = None,
-        status: str | None = None,
-        autostart: bool | None = None,
     ) -> None:
         if not self.available:
             return
@@ -536,10 +590,6 @@ class Tray:
                 self._toggle_label = toggle_label
             if toggle_enabled is not None:
                 self._toggle_enabled = toggle_enabled
-            if status is not None:
-                self._status = status
-            if autostart is not None:
-                self._autostart = autostart
             if icon is not None:
                 self._current_icon = icon if icon in _ICON_COLORS else "idle"
             self._apply()
@@ -563,20 +613,9 @@ class Tray:
             return
         choice = 0
         try:
-            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, _MENU_STATUS, self._status)
-            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, _MENU_SHOW, "显示主界面")
             flags = MF_STRING if self._toggle_enabled else (MF_STRING | MF_GRAYED)
             user32.AppendMenuW(menu, flags, _MENU_TOGGLE, self._toggle_label)
-            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            auto_flags = MF_STRING
-            if self._autostart:
-                auto_flags |= MF_CHECKED
-            if not self._autostart_enabled:
-                auto_flags |= MF_GRAYED
-            user32.AppendMenuW(menu, auto_flags, _MENU_AUTOSTART, "开机自启")
-            log_flags = MF_STRING if self._on_open_log else (MF_STRING | MF_GRAYED)
-            user32.AppendMenuW(menu, log_flags, _MENU_OPEN_LOG, "打开日志")
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, _MENU_QUIT, "退出")
             point = wintypes.POINT()
@@ -594,10 +633,6 @@ class Tray:
             self._post(self._on_show)
         elif choice == _MENU_TOGGLE and self._toggle_enabled:
             self._post(self._on_toggle)
-        elif choice == _MENU_AUTOSTART and self._autostart_enabled and self._on_autostart:
-            self._post(self._on_autostart)
-        elif choice == _MENU_OPEN_LOG and self._on_open_log:
-            self._post(self._on_open_log)
         elif choice == _MENU_QUIT:
             self._post(self._on_quit)
 
