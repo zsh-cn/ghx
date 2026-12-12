@@ -650,8 +650,15 @@ class GhxServer:
         self._conns.add(conn)
         return conn
     def _prepare_tls(self, sni: str) -> None:
-        self.certs.prepare(sni)
-        self.certs.server_context()
+        prepare = getattr(self.certs, "prepare_soon", None)
+        if prepare is not None:
+            prepare(sni)
+    def _cached_context(self, sni: str):
+        getter = getattr(self.certs, "cached_context", None)
+        return getter(sni) if getter is not None else None
+    def _coverable(self, sni: str) -> bool:
+        check = getattr(self.certs, "covered_by_fallback", None)
+        return True if check is None else bool(check(sni))
     async def _handle_https(self, reader, writer) -> None:
         conn: Conn | None = None
         try:
@@ -679,7 +686,12 @@ class GhxServer:
                 if len(buf) >= MAX_HELLO:
                     return
             self._report_gap(sni)
-            await asyncio.to_thread(self._prepare_tls, sni)
+            if not getattr(self.certs, "server_ready", lambda: True)():
+                await asyncio.to_thread(self.certs.server_context)
+            if self._cached_context(sni) is None and not self._coverable(sni):
+                await asyncio.to_thread(self.certs.prepare, sni)
+            else:
+                self._prepare_tls(sni)
             tls = TlsStream(
                 reader, writer, self.certs.server_context(), server_side=True, initial=buf
             )
@@ -1327,9 +1339,12 @@ class GhxServer:
             return
         with contextlib.suppress(OSError):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        size = int(config.SOCKET_BUFFER or 0)
+        if size <= 0:
+            return
         with contextlib.suppress(OSError):
-            size = int(config.SOCKET_BUFFER)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+        with contextlib.suppress(OSError):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
     def _note_success(self, host: str, ip: str, latency: float | None = None) -> None:
         if not self.domain_set.match(host):

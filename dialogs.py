@@ -280,8 +280,10 @@ def open_settings(app) -> None:
     dialog = app._dialog("加速设置", 560, 660)
     outer = ttk.Frame(dialog, padding=16)
     outer.pack(fill="both", expand=True)
+    buttons = ttk.Frame(outer)
+    buttons.pack(side="bottom", fill="x", pady=(12, 0))
     wrap = ttk.Frame(outer)
-    wrap.pack(fill="both", expand=True)
+    wrap.pack(side="top", fill="both", expand=True)
     canvas = tk.Canvas(wrap, highlightthickness=0, bg=app._palette["bg"])
     scroll = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=scroll.set)
@@ -400,7 +402,7 @@ def open_settings(app) -> None:
         ("retry_attempts", "失败重试次数", "次"),
         ("failure_cooldown", "失败冷却", "秒"),
         ("response_timeout", "首字节超时", "秒"),
-        ("socket_buffer_kb", "套接字缓冲", "KB"),
+        ("socket_buffer_kb", "套接字缓冲（0=系统自动）", "KB"),
         ("pool_max_requests", "连接复用上限", "请求"),
         ("pool_max_age", "连接最长存活", "秒"),
     )
@@ -454,7 +456,7 @@ def open_settings(app) -> None:
         row=row, column=0, columnspan=6, sticky="w", pady=(2, 2)
     )
     row += 1
-    ttk.Checkbutton(body, text="启动前检查 DNS 可用性", variable=dns_check_var).grid(
+    ttk.Checkbutton(body, text="启动后检查 DNS 可用性（不阻塞启动）", variable=dns_check_var).grid(
         row=row, column=0, columnspan=6, sticky="w", pady=(2, 2)
     )
     row += 1
@@ -521,7 +523,7 @@ def open_settings(app) -> None:
                 "hedge": hedge_var.get(),
                 "failure_cooldown": read_float("failure_cooldown", "失败冷却", 5, 300),
                 "response_timeout": read_float("response_timeout", "首字节超时", 3, 120),
-                "socket_buffer_kb": read_int("socket_buffer_kb", "套接字缓冲", 64, 1024),
+                "socket_buffer_kb": read_int("socket_buffer_kb", "套接字缓冲", 0, 1024),
                 "pool": pool_var.get(),
                 "ssh_fallback": ssh_var.get(),
                 "tls_probe": tls_var.get(),
@@ -561,14 +563,12 @@ def open_settings(app) -> None:
             )
         elif old_mode == app.settings.mode:
             app._show_notice("info", "加速设置已保存", "多数选项即时生效。")
-    buttons = ttk.Frame(outer)
-    buttons.pack(fill="x", pady=(12, 0))
     ttk.Button(buttons, text="保存", command=save).pack(side="right")
     ttk.Button(buttons, text="取消", command=dialog.destroy).pack(
         side="right", padx=(8, 0)
     )
     dialog.update_idletasks()
-    canvas.configure(height=body.winfo_reqheight())
+    canvas.configure(height=min(body.winfo_reqheight(), int(420 * app._ui_scale)))
     app._place_dialog(
         dialog, 600, 480, max_height=dialog.winfo_screenheight() - 160
     )

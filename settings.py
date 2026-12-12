@@ -103,17 +103,17 @@ class Settings:
     mode: str = MODE_AUTO
     dns_servers: list[str] = field(default_factory=lambda: list(config.DEFAULT_DNS_SERVERS))
     dns_fallback: bool = True
-    dns_check: bool = True
+    dns_check: bool = False
     max_candidates: int = 8
-    measure_concurrency: int = 6
+    measure_concurrency: int = 12
     connect_timeout: float = 8.0
-    speed_timeout: float = 4.0
+    speed_timeout: float = 5.0
     refresh_interval: float = 30.0
     retry_attempts: int = 2
     hedge: bool = True
     failure_cooldown: float = 30.0
     max_replay_kb: int = 64
-    socket_buffer_kb: int = 256
+    socket_buffer_kb: int = 0
     response_timeout: float = 30.0
     pool: bool = True
     ssh_fallback: bool = True
@@ -137,16 +137,16 @@ class Settings:
         self.dns_check = bool(self.dns_check)
         self.max_candidates = _clamp(self.max_candidates, 2, 16, 8, integer=True)
         self.measure_concurrency = _clamp(
-            self.measure_concurrency, 1, 16, 6, integer=True
+            self.measure_concurrency, 1, 16, 12, integer=True
         )
         self.connect_timeout = _clamp(self.connect_timeout, 2.0, 30.0, 8.0)
-        self.speed_timeout = _clamp(self.speed_timeout, 1.0, 15.0, 4.0)
+        self.speed_timeout = _clamp(self.speed_timeout, 1.0, 15.0, 5.0)
         self.refresh_interval = _clamp(self.refresh_interval, 10.0, 600.0, 30.0)
         self.retry_attempts = _clamp(self.retry_attempts, 1, 5, 2, integer=True)
         self.hedge = bool(self.hedge)
         self.failure_cooldown = _clamp(self.failure_cooldown, 5.0, 300.0, 30.0)
         self.max_replay_kb = _clamp(self.max_replay_kb, 0, 1024, 64, integer=True)
-        self.socket_buffer_kb = _clamp(self.socket_buffer_kb, 64, 1024, 256, integer=True)
+        self.socket_buffer_kb = _clamp(self.socket_buffer_kb, 0, 1024, 0, integer=True)
         self.response_timeout = _clamp(self.response_timeout, 3.0, 120.0, 30.0)
         self.pool = bool(self.pool)
         self.ssh_fallback = bool(self.ssh_fallback)
@@ -213,17 +213,17 @@ def from_mapping(payload: dict | None) -> Settings:
         mode=data.get("mode", MODE_AUTO),
         dns_servers=data.get("dns_servers", list(config.DEFAULT_DNS_SERVERS)),
         dns_fallback=_as_bool(data.get("dns_fallback", True)),
-        dns_check=_as_bool(data.get("dns_check", True)),
+        dns_check=_as_bool(data.get("dns_check", False)),
         max_candidates=data.get("max_candidates", 8),
-        measure_concurrency=data.get("measure_concurrency", 6),
+        measure_concurrency=data.get("measure_concurrency", 12),
         connect_timeout=data.get("connect_timeout", 8.0),
-        speed_timeout=data.get("speed_timeout", 4.0),
+        speed_timeout=data.get("speed_timeout", 5.0),
         refresh_interval=data.get("refresh_interval", 30.0),
         retry_attempts=data.get("retry_attempts", 2),
         hedge=_as_bool(data.get("hedge", True)),
         failure_cooldown=data.get("failure_cooldown", 30.0),
         max_replay_kb=data.get("max_replay_kb", 64),
-        socket_buffer_kb=data.get("socket_buffer_kb", 256),
+        socket_buffer_kb=data.get("socket_buffer_kb", 0),
         response_timeout=data.get("response_timeout", 30.0),
         pool=_as_bool(data.get("pool", True)),
         ssh_fallback=_as_bool(data.get("ssh_fallback", True)),

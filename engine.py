@@ -98,42 +98,6 @@ class Engine(threading.Thread):
                 f"已启用二级代理：{config.UPSTREAM_PROXY}（不再自行测速选路）",
                 level="Warn",
             )
-        if config.DNS_CHECK:
-            results = []
-            check = getattr(self.resolver.dns, "check_servers", None)
-            if check is not None:
-                try:
-                    results = await asyncio.wait_for(check(), timeout=14.0)
-                except Exception:
-                    results = []
-            if results:
-                failed = [name for name, ok in results if not ok]
-                if any(ok for _name, ok in results):
-                    if failed:
-                        self._log(
-                            f"DNS 可用性检查通过；不可用来源：{', '.join(failed)}",
-                            level="Warn",
-                        )
-                    else:
-                        self._log("DNS 可用性检查全部通过", level="Debug")
-                else:
-                    self._log(
-                        "全部 DNS 来源检查未通过，仍继续启动并按候选地址兜底",
-                        level="Warn",
-                    )
-                    self.bus.put(("notice", ("dns_warning", "", self.uid)))
-            else:
-                try:
-                    ok = await asyncio.wait_for(self.resolver.check("github.com"), 6.0)
-                except Exception:
-                    ok = False
-                if ok:
-                    self._log("DNS 可用性检查通过", level="Debug")
-                else:
-                    self._log(
-                        "DNS 可用性检查未通过，仍继续启动并按候选地址兜底", level="Warn"
-                    )
-                    self.bus.put(("notice", ("dns_warning", "", self.uid)))
         self.server = GhxServer(
             self.resolver,
             self.certs,
@@ -157,6 +121,8 @@ class Engine(threading.Thread):
         if self._stop_requested:
             self._stop_event.set()
         self.bus.put(("proxy_state", ("listening", self.ports, self.uid)))
+        if config.DNS_CHECK:
+            self._spawn(self._check_dns())
         await asyncio.to_thread(self._take_over)
         if self.mode not in ("hosts", "dns"):
             await self.server.proxy_only()
@@ -178,6 +144,47 @@ class Engine(threading.Thread):
             self._spawn(self._warm_rest())
         await self._stop_event.wait()
         await self._cleanup()
+    async def _check_dns(self) -> None:
+        if self.resolver is None:
+            return
+        try:
+            results: list[tuple[str, bool]] = []
+            check = getattr(self.resolver.dns, "check_servers", None)
+            if check is not None:
+                try:
+                    results = await asyncio.wait_for(check(), timeout=14.0)
+                except Exception:
+                    results = []
+            if results:
+                failed = [name for name, ok in results if not ok]
+                if any(ok for _name, ok in results):
+                    if failed:
+                        self._log(
+                            f"DNS 可用性检查通过；不可用来源：{', '.join(failed)}",
+                            level="Warn",
+                        )
+                    else:
+                        self._log("DNS 可用性检查全部通过", level="Debug")
+                else:
+                    self._log(
+                        "全部 DNS 来源检查未通过，仍继续启动并按候选地址兜底",
+                        level="Warn",
+                    )
+                    self.bus.put(("notice", ("dns_warning", "", self.uid)))
+                return
+            try:
+                ok = await asyncio.wait_for(self.resolver.check("github.com"), 6.0)
+            except Exception:
+                ok = False
+            if ok:
+                self._log("DNS 可用性检查通过", level="Debug")
+            else:
+                self._log(
+                    "DNS 可用性检查未通过，仍继续启动并按候选地址兜底", level="Warn"
+                )
+                self.bus.put(("notice", ("dns_warning", "", self.uid)))
+        except Exception as exc:
+            logfile.debug(f"DNS 可用性检查出错：{exc!r}", category="GHX")
     def _resolve_mode(self) -> str:
         preference = str(config.MODE or "auto").lower()
         can_hosts = syscfg.can_write_hosts()

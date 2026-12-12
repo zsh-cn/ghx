@@ -17,6 +17,7 @@ CA_DAYS = 3650
 LEAF_DAYS = 365
 LEAF_RENEW_AFTER = 300 * 86400
 FALLBACK_NAME = "ghx-local"
+GEN_SLOTS = threading.Semaphore(6)
 class CertError(RuntimeError):
     pass
 def find_openssl() -> str | None:
@@ -132,6 +133,7 @@ class CertService:
         self._gen_lock = threading.Lock()
         self._server_ctx: ssl.SSLContext | None = None
         self._client_ctx: ssl.SSLContext | None = None
+        self._pending: set[str] = set()
         self._thumbprint = ""
     def ensure_ca(self) -> bool:
         config.CA_DIR.mkdir(parents=True, exist_ok=True)
@@ -329,10 +331,44 @@ class CertService:
             name = FALLBACK_NAME
         with self._lock:
             return self._contexts.get(name)
-    def _schedule(self, domain: str) -> None:
+    def cached_context(self, domain: str) -> ssl.SSLContext | None:
+        return self._cached_for(domain)
+    def server_ready(self) -> bool:
+        return self._server_ctx is not None
+    def covered_by_fallback(self, domain: str) -> bool:
+        try:
+            return self._pick_name(domain) != FALLBACK_NAME
+        except Exception:
+            return False
+    def prepare_soon(self, domain: str) -> None:
+        domain = (domain or "").strip().lower().rstrip(".")
+        if not domain:
+            return
+        try:
+            name = self._pick_name(domain)
+        except Exception:
+            return
+        with self._lock:
+            if name in self._contexts or name in self._pending:
+                return
+            self._pending.add(name)
         threading.Thread(
-            target=self.prepare, args=(domain,), name="ghx-cert", daemon=True
+            target=self._prepare_pending,
+            args=(domain, name),
+            name="ghx-cert",
+            daemon=True,
         ).start()
+    def _prepare_pending(self, domain: str, name: str) -> None:
+        try:
+            with contextlib.suppress(Exception):
+                with GEN_SLOTS:
+                    self._ensure_leaf(name)
+            self.context_for(domain)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._pending.discard(name)
     def prewarm(self) -> None:
         self._ensure_leaf(FALLBACK_NAME)
         threading.Thread(target=self._prewarm_rest, name="ghx-cert-prewarm", daemon=True).start()
@@ -379,7 +415,7 @@ class CertService:
                     return
                 cached = self._cached_for(servername)
                 if cached is None:
-                    self._schedule(servername)
+                    self.prepare_soon(servername)
                 sslobj.context = cached or fallback
             ctx.set_servername_callback(on_sni)
             self._server_ctx = ctx

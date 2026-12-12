@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -72,7 +72,7 @@ STATE_TTL = 300.0
 STATE_TTL_BAD = 60.0
 REFRESH_PAUSE = 1.0
 REFRESH_INTERVAL = 30.0
-MEASURE_CONCURRENCY = 6
+MEASURE_CONCURRENCY = 12
 DEFAULT_DNS_SERVERS: tuple[str, ...] = (
     "https://doh.pub/dns-query",
     "https://dns.alidns.com/dns-query",
@@ -97,7 +97,7 @@ HEDGE_WIDTH = 2
 MAX_REPLAY_BODY = 64 * 1024
 FAILURE_COOLDOWN = 30.0
 FAILURE_COOLDOWN_MAX = 300.0
-SOCKET_BUFFER = 256 * 1024
+SOCKET_BUFFER = 0
 IPV6 = "auto"
 IPV6_AUTO = True
 POOL_MAX_REQUESTS = 100

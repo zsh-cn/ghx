@@ -4,6 +4,7 @@ import contextlib
 import ssl
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,27 +72,42 @@ class SniHandshakeTest(unittest.IsolatedAsyncioTestCase):
         for patch in self._patches:
             patch.stop()
         self._tmp.cleanup()
-    async def test_leaf_for_sni_and_http11_alpn(self) -> None:
+    async def _presented(self, server_name: str) -> tuple[bytes, str | None]:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         ctx.set_alpn_protocols(["h2", "http/1.1"])
         reader, writer = await asyncio.open_connection(
-            "127.0.0.1", self.port, ssl=ctx, server_hostname="gist.github.com"
+            "127.0.0.1", self.port, ssl=ctx, server_hostname=server_name
         )
         try:
             sslobj = writer.get_extra_info("ssl_object")
-            self.assertEqual(sslobj.selected_alpn_protocol(), "http/1.1")
-            presented = sslobj.getpeercert(binary_form=True)
-            expected = ssl.PEM_cert_to_DER_cert(
-                (config.LEAF_DIR / "gist.github.com.crt").read_text("ascii")
-            )
-            self.assertEqual(presented, expected, "SNI 应选中该域名自己的证书")
+            return sslobj.getpeercert(binary_form=True), sslobj.selected_alpn_protocol()
         finally:
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
+            writer.transport.abort()
             with contextlib.suppress(Exception):
                 await reader.read()
+    async def test_leaf_for_sni_and_http11_alpn(self) -> None:
+        presented, alpn = await self._presented("gist.github.com")
+        self.assertEqual(alpn, "http/1.1")
+        fallback = ssl.PEM_cert_to_DER_cert(
+            (config.LEAF_DIR / "ghx-local.crt").read_text("ascii")
+        )
+        self.assertEqual(
+            presented, fallback, "首次连接不等签发，先用兜底证书把握手做完"
+        )
+        leaf = config.LEAF_DIR / "gist.github.com.crt"
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not leaf.is_file():
+            await asyncio.sleep(0.1)
+        self.assertTrue(leaf.is_file(), "后台应补签出 gist.github.com 的证书")
+        expected = ssl.PEM_cert_to_DER_cert(leaf.read_text("ascii"))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            presented, _alpn = await self._presented("gist.github.com")
+            if presented == expected:
+                return
+            await asyncio.sleep(0.1)
+        self.assertEqual(presented, expected, "补签完成后新连接应选中该域名自己的证书")
 if __name__ == "__main__":
     unittest.main()

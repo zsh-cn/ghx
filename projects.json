@@ -1,0 +1,575 @@
+{
+  "version": 1,
+  "groups": [
+    {
+      "name": "网页与 API",
+      "order": 0,
+      "items": [
+        {
+          "name": "github.com",
+          "match": [
+            "github.com"
+          ],
+          "enabled": true,
+          "order": 0,
+          "listen": [
+            "github.com"
+          ],
+          "sni": false
+        },
+        {
+          "name": "www.github.com",
+          "match": [
+            "www.github.com"
+          ],
+          "enabled": true,
+          "order": 1,
+          "listen": [
+            "www.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "api.github.com",
+          "match": [
+            "api.github.com"
+          ],
+          "enabled": true,
+          "order": 2,
+          "listen": [
+            "api.github.com"
+          ],
+          "sni": false
+        },
+        {
+          "name": "gist.github.com",
+          "match": [
+            "gist.github.com"
+          ],
+          "enabled": true,
+          "order": 3,
+          "listen": [
+            "gist.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "uploads.github.com",
+          "match": [
+            "uploads.github.com"
+          ],
+          "enabled": true,
+          "order": 4,
+          "listen": [
+            "uploads.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "githubstatus.com",
+          "match": [
+            "githubstatus.com"
+          ],
+          "enabled": true,
+          "order": 5,
+          "listen": [
+            "githubstatus.com"
+          ],
+          "sni": false
+        },
+        {
+          "name": "central.github.com",
+          "match": [
+            "central.github.com"
+          ],
+          "enabled": true,
+          "order": 6,
+          "listen": [
+            "central.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "desktop.github.com",
+          "match": [
+            "desktop.github.com"
+          ],
+          "enabled": true,
+          "order": 7,
+          "listen": [
+            "desktop.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "vscode-auth.github.com",
+          "match": [
+            "vscode-auth.github.com"
+          ],
+          "enabled": true,
+          "order": 8,
+          "listen": [
+            "vscode-auth.github.com"
+          ]
+        },
+        {
+          "name": "alive.github.com",
+          "match": [
+            "alive.github.com"
+          ],
+          "enabled": true,
+          "order": 9,
+          "listen": [
+            "alive.github.com"
+          ]
+        },
+        {
+          "name": "github.dev",
+          "match": [
+            "github.dev"
+          ],
+          "enabled": true,
+          "order": 10,
+          "listen": [
+            "github.dev"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "静态资源",
+      "order": 1,
+      "items": [
+        {
+          "name": "github.githubassets.com",
+          "match": [
+            "github.githubassets.com"
+          ],
+          "enabled": true,
+          "order": 11,
+          "listen": [
+            "github.githubassets.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "avatars.githubusercontent.com",
+          "match": [
+            "avatars.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 12,
+          "listen": [
+            "avatars.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "camo.githubusercontent.com",
+          "match": [
+            "camo.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 13,
+          "listen": [
+            "camo.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "favicons.githubusercontent.com",
+          "match": [
+            "favicons.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 14,
+          "listen": [
+            "favicons.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "collector.github.com",
+          "match": [
+            "collector.github.com"
+          ],
+          "enabled": true,
+          "order": 15,
+          "listen": [
+            "collector.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "user-images.githubusercontent.com",
+          "match": [
+            "user-images.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 16,
+          "listen": [
+            "user-images.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "private-user-images.githubusercontent.com",
+          "match": [
+            "private-user-images.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 17,
+          "listen": [
+            "private-user-images.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        }
+      ]
+    },
+    {
+      "name": "代码与下载",
+      "order": 2,
+      "items": [
+        {
+          "name": "raw.githubusercontent.com",
+          "match": [
+            "raw.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 18,
+          "listen": [
+            "raw.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "gist.githubusercontent.com",
+          "match": [
+            "gist.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 19,
+          "listen": [
+            "gist.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "codeload.github.com",
+          "match": [
+            "codeload.github.com"
+          ],
+          "enabled": true,
+          "order": 20,
+          "listen": [
+            "codeload.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "objects.githubusercontent.com",
+          "match": [
+            "objects.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 21,
+          "listen": [
+            "objects.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "media.githubusercontent.com",
+          "match": [
+            "media.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 22,
+          "listen": [
+            "media.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "release-assets.githubusercontent.com",
+          "match": [
+            "release-assets.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 23,
+          "listen": [
+            "release-assets.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "github-releases.githubusercontent.com",
+          "match": [
+            "github-releases.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 24,
+          "listen": [
+            "github-releases.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "github-registry-files.githubusercontent.com",
+          "match": [
+            "github-registry-files.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 25,
+          "listen": [
+            "github-registry-files.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        }
+      ]
+    },
+    {
+      "name": "包仓库",
+      "order": 3,
+      "items": [
+        {
+          "name": "ghcr.io",
+          "match": [
+            "ghcr.io"
+          ],
+          "enabled": true,
+          "order": 26,
+          "listen": [
+            "ghcr.io"
+          ]
+        },
+        {
+          "name": "npm.pkg.github.com",
+          "match": [
+            "npm.pkg.github.com"
+          ],
+          "enabled": true,
+          "order": 27,
+          "listen": [
+            "npm.pkg.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "maven.pkg.github.com",
+          "match": [
+            "maven.pkg.github.com"
+          ],
+          "enabled": true,
+          "order": 28,
+          "listen": [
+            "maven.pkg.github.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "pkg-containers.githubusercontent.com",
+          "match": [
+            "pkg-containers.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 29,
+          "listen": [
+            "pkg-containers.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        }
+      ]
+    },
+    {
+      "name": "CI 与 Copilot",
+      "order": 4,
+      "items": [
+        {
+          "name": "pipelines.actions.githubusercontent.com",
+          "match": [
+            "pipelines.actions.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 30,
+          "listen": [
+            "pipelines.actions.githubusercontent.com"
+          ]
+        },
+        {
+          "name": "api.githubcopilot.com",
+          "match": [
+            "api.githubcopilot.com"
+          ],
+          "enabled": true,
+          "order": 31,
+          "listen": [
+            "api.githubcopilot.com"
+          ]
+        },
+        {
+          "name": "copilot-proxy.githubusercontent.com",
+          "match": [
+            "copilot-proxy.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 32,
+          "listen": [
+            "copilot-proxy.githubusercontent.com"
+          ],
+          "sni": false,
+          "ignore_cert": true
+        }
+      ]
+    },
+    {
+      "name": "旧版 Release 直链",
+      "order": 5,
+      "items": [
+        {
+          "name": "github-cloud.s3.amazonaws.com",
+          "match": [
+            "github-cloud.s3.amazonaws.com"
+          ],
+          "enabled": true,
+          "order": 33,
+          "listen": [
+            "github-cloud.s3.amazonaws.com"
+          ]
+        },
+        {
+          "name": "github-production-release-asset-2e65be.s3.amazonaws.com",
+          "match": [
+            "github-production-release-asset-2e65be.s3.amazonaws.com"
+          ],
+          "enabled": true,
+          "order": 34,
+          "listen": [
+            "github-production-release-asset-2e65be.s3.amazonaws.com"
+          ]
+        },
+        {
+          "name": "github-production-user-asset-6210df.s3.amazonaws.com",
+          "match": [
+            "github-production-user-asset-6210df.s3.amazonaws.com"
+          ],
+          "enabled": true,
+          "order": 35,
+          "listen": [
+            "github-production-user-asset-6210df.s3.amazonaws.com"
+          ]
+        },
+        {
+          "name": "github-production-repository-file-5c1aeb.s3.amazonaws.com",
+          "match": [
+            "github-production-repository-file-5c1aeb.s3.amazonaws.com"
+          ],
+          "enabled": true,
+          "order": 36,
+          "listen": [
+            "github-production-repository-file-5c1aeb.s3.amazonaws.com"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "通配域名（仅 DNS 拦截 / 代理模式生效）",
+      "order": 6,
+      "items": [
+        {
+          "name": "*.github.com",
+          "match": [
+            "*.github.com"
+          ],
+          "enabled": true,
+          "order": 0,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.githubusercontent.com",
+          "match": [
+            "*.githubusercontent.com"
+          ],
+          "enabled": true,
+          "order": 1,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.githubassets.com",
+          "match": [
+            "*.githubassets.com"
+          ],
+          "enabled": true,
+          "order": 2,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.github.io",
+          "match": [
+            "*.github.io"
+          ],
+          "enabled": true,
+          "order": 3,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.githubapp.com",
+          "match": [
+            "*.githubapp.com"
+          ],
+          "enabled": true,
+          "order": 4,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.githubcopilot.com",
+          "match": [
+            "*.githubcopilot.com"
+          ],
+          "enabled": true,
+          "order": 5,
+          "sni": false,
+          "ignore_cert": true
+        },
+        {
+          "name": "*.app.github.dev",
+          "match": [
+            "*.app.github.dev"
+          ],
+          "enabled": true,
+          "order": 6,
+          "sni": false,
+          "ignore_cert": true
+        }
+      ]
+    }
+  ]
+}
