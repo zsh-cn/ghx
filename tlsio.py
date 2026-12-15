@@ -6,22 +6,43 @@ import config
 BUF_SIZE = config.BUF_SIZE
 class NotTlsError(Exception):
     pass
+MAX_TLS_RECORD = 16 * 1024 + 2048
 def parse_client_hello(data: bytes) -> tuple[bool, str]:
     if len(data) < 5:
         return False, ""
     if data[0] != 0x16 or data[1] != 0x03:
         raise NotTlsError("不是 TLS 记录")
-    record_len = int.from_bytes(data[3:5], "big")
-    end = 5 + record_len
-    if len(data) < end:
-        return False, ""
-    body = data[5:end]
-    if len(body) < 4 or body[0] != 0x01:
-        raise NotTlsError("不是 ClientHello")
-    try:
-        return True, _read_sni(body[4:])
-    except (IndexError, ValueError):
-        return True, ""
+    payload = bytearray()
+    pos = 0
+    total = len(data)
+    while pos + 5 <= total:
+        if data[pos] != 0x16 or data[pos + 1] != 0x03:
+            raise NotTlsError("不是 TLS 记录")
+        record_len = int.from_bytes(data[pos + 3 : pos + 5], "big")
+        if record_len <= 0 or record_len > MAX_TLS_RECORD:
+            raise NotTlsError("TLS 记录长度异常")
+        body_start = pos + 5
+        body_end = body_start + record_len
+        if body_end > total:
+            available = data[body_start:]
+            if available:
+                if not payload and available[0] != 0x01:
+                    raise NotTlsError("不是 ClientHello")
+                payload += available
+            return False, ""
+        body = data[body_start:body_end]
+        if not payload and (not body or body[0] != 0x01):
+            raise NotTlsError("不是 ClientHello")
+        payload += body
+        if len(payload) >= 4:
+            need = 4 + int.from_bytes(payload[1:4], "big")
+            if len(payload) >= need:
+                try:
+                    return True, _read_sni(bytes(payload[4:need]))
+                except (IndexError, ValueError):
+                    return True, ""
+        pos = body_end
+    return False, ""
 def _read_sni(body: bytes) -> str:
     pos = 0
     def take(count: int) -> bytes:

@@ -130,7 +130,11 @@ def _parse_response(
     )
     if rid != tid:
         raise DnsError("DNS 事务号不匹配")
+    if not (flags & 0x8000):
+        raise DnsError("不是 DNS 应答报文")
     rcode = flags & 0x000F
+    if rcode == 3:
+        return [], config.DNS_TTL_MIN
     if rcode:
         raise DnsError(f"DNS 状态码 {rcode}")
     truncated = bool(flags & 0x0200)
@@ -163,6 +167,8 @@ def _parse_response(
     return addresses, ttl, truncated
 def _parse_json(payload: dict, qtype: int = _QUERY_TYPE_A) -> tuple[list[str], float]:
     status = payload.get("Status", payload.get("status", 0))
+    if status in (3, "3"):
+        return [], config.DNS_TTL_MIN
     if status not in (0, None):
         raise DnsError(f"状态码 {status}")
     addresses: list[str] = []
@@ -344,33 +350,46 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
                     return bytes(out)
         out += await reader.readexactly(size)
         await reader.readexactly(2)
+def _server_family(server: str) -> int:
+    return socket.AF_INET6 if ":" in server else socket.AF_INET
+def _same_address(left: str, right: str) -> bool:
+    try:
+        return ipaddress.ip_address(left) == ipaddress.ip_address(right)
+    except ValueError:
+        return left == right
 async def _udp_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
     tid, query = _build_query(domain, qtype)
     loop = asyncio.get_running_loop()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = socket.socket(_server_family(server), socket.SOCK_DGRAM)
     sock.setblocking(False)
     try:
+        deadline = loop.time() + timeout
         for attempt in range(2):
+            if loop.time() >= deadline:
+                break
             await loop.sock_sendto(sock, query, (server, 53))
-            deadline = loop.time() + timeout * 0.5
+            attempt_deadline = min(deadline, loop.time() + max(0.05, timeout * 0.5))
             while True:
-                left = deadline - loop.time()
+                left = attempt_deadline - loop.time()
                 if left <= 0:
                     break
                 try:
-                    data, _addr = await asyncio.wait_for(
+                    data, addr = await asyncio.wait_for(
                         loop.sock_recvfrom(sock, 4096), left
                     )
                 except asyncio.TimeoutError:
                     break
+                if addr and not _same_address(str(addr[0]), server):
+                    continue
                 try:
                     addresses, ttl, truncated = _parse_response(data, tid, qtype)
                 except DnsError:
                     continue
                 if truncated:
-                    return await _tcp_query(server, domain, timeout, qtype)
+                    remaining = max(0.05, deadline - loop.time())
+                    return await _tcp_query(server, domain, remaining, qtype)
                 return addresses, ttl
         raise asyncio.TimeoutError(f"{server} 无响应")
     finally:
@@ -395,10 +414,13 @@ async def _tcp_query(
 async def _plain_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     try:
-        return await _udp_query(server, domain, timeout, qtype)
-    except (OSError, DnsError):
-        return await _tcp_query(server, domain, timeout, qtype)
+        return await _udp_query(server, domain, max(0.2, timeout * 0.5), qtype)
+    except (OSError, DnsError, asyncio.TimeoutError):
+        left = max(0.2, timeout - (loop.time() - started))
+        return await _tcp_query(server, domain, left, qtype)
 async def _system_query(
     domain: str, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
@@ -511,8 +533,17 @@ class DnsClient:
                         self.timeout,
                     )
             except asyncio.TimeoutError as exc:
+                if endpoint.startswith(("http://", "https://")):
+                    client = self._doh.get(endpoint)
+                    if client is not None:
+                        client.close()
+                self._mark(name, False)
                 raise DnsError(f"{name}: 超时") from exc
             except Exception as exc:
+                if endpoint.startswith(("http://", "https://")):
+                    client = self._doh.get(endpoint)
+                    if client is not None:
+                        client.close()
                 self._mark(name, False)
                 raise DnsError(f"{name}: {exc}") from exc
             self._mark(name, True)

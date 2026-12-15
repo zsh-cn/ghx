@@ -26,10 +26,10 @@ HOP_HEADERS = frozenset(
         "upgrade",
     )
 )
-MAX_HELLO = 16 * 1024
+MAX_HELLO = 64 * 1024
 IDEMPOTENT_METHODS = frozenset(("GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"))
 SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS", "TRACE"))
-MAX_CONNECT_TRIES = 4
+MAX_CONNECT_TRIES = 8
 REASONS = {
     200: "OK",
     204: "No Content",
@@ -40,6 +40,8 @@ REASONS = {
     502: "Bad Gateway",
     503: "Service Unavailable",
 }
+async def _in_thread(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
 def _header_index(headers: list[tuple[str, str]]) -> dict[str, str]:
     index: dict[str, str] = {}
     for name, value in headers:
@@ -414,12 +416,13 @@ async def _proxy_socks5(
     proxy: _UpstreamProxy,
     timeout: float,
 ) -> None:
-    method = 0x02 if proxy.user else 0x00
-    writer.write(bytes((0x05, 0x01, method)))
+    methods = b"\x00\x02" if proxy.user else b"\x00"
+    writer.write(bytes((0x05, len(methods))) + methods)
     await asyncio.wait_for(writer.drain(), timeout)
     reply = await asyncio.wait_for(reader.readexactly(2), timeout)
-    if reply[0] != 0x05 or reply[1] != method:
+    if reply[0] != 0x05 or reply[1] not in methods:
         raise ProxyError(502, "上游 SOCKS5 代理不接受认证方式")
+    method = reply[1]
     if method == 0x02:
         user = proxy.user.encode()
         password = proxy.password.encode()
@@ -430,7 +433,11 @@ async def _proxy_socks5(
         status = await asyncio.wait_for(reader.readexactly(2), timeout)
         if status[1] != 0x00:
             raise ProxyError(502, "上游 SOCKS5 代理认证失败")
-    address = host.encode("idna") if not _is_ip_literal(host) else b""
+    try:
+        encoded_host = host.encode("idna")
+    except UnicodeError as exc:
+        raise ProxyError(502, "SOCKS5 目标域名无效") from exc
+    address = encoded_host if not _is_ip_literal(host) else b""
     if address:
         request = bytes((0x05, 0x01, 0x00, 0x03, len(address))) + address
     else:
@@ -460,11 +467,31 @@ async def _proxy_socks4(
     proxy: _UpstreamProxy,
     timeout: float,
 ) -> None:
-    packed = ipaddress.ip_address(host)
-    if packed.version != 4:
-        raise ProxyError(502, "SOCKS4 只支持 IPv4 目标")
+    suffix = b""
+    try:
+        packed = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            name = host.encode("idna")
+        except UnicodeError as exc:
+            raise ProxyError(502, "SOCKS4 目标域名无效") from exc
+        if not name or len(name) > 255:
+            raise ProxyError(502, "SOCKS4 目标域名过长")
+        ip_bytes = b"\x00\x00\x00\x01"
+        suffix = name + b"\x00"
+    else:
+        if packed.version != 4:
+            raise ProxyError(502, "SOCKS4 只支持 IPv4 目标")
+        ip_bytes = packed.packed
     user = proxy.user.encode()
-    request = bytes((0x04, 0x01)) + port.to_bytes(2, "big") + packed.packed + user + b"\x00"
+    request = (
+        bytes((0x04, 0x01))
+        + port.to_bytes(2, "big")
+        + ip_bytes
+        + user
+        + b"\x00"
+        + suffix
+    )
     writer.write(request)
     await asyncio.wait_for(writer.drain(), timeout)
     reply = await asyncio.wait_for(reader.readexactly(8), timeout)
@@ -687,9 +714,9 @@ class GhxServer:
                     return
             self._report_gap(sni)
             if not getattr(self.certs, "server_ready", lambda: True)():
-                await asyncio.to_thread(self.certs.server_context)
+                await _in_thread(self.certs.server_context)
             if self._cached_context(sni) is None and not self._coverable(sni):
-                await asyncio.to_thread(self.certs.prepare, sni)
+                await _in_thread(self.certs.prepare, sni)
             else:
                 self._prepare_tls(sni)
             tls = TlsStream(
@@ -1179,9 +1206,20 @@ class GhxServer:
         timeout = max(2.0, float(config.UPSTREAM_PROXY_TIMEOUT or 8.0))
         writer = None
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(proxy.host, proxy.port), timeout
-            )
+            if proxy.scheme == "https":
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        proxy.host,
+                        proxy.port,
+                        ssl=self.certs.client_context(),
+                        server_hostname=proxy.host,
+                    ),
+                    timeout,
+                )
+            else:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(proxy.host, proxy.port), timeout
+                )
             if proxy.scheme == "socks4":
                 await _proxy_socks4(reader, writer, host, port, proxy, timeout)
             elif proxy.socks:
@@ -1208,6 +1246,18 @@ class GhxServer:
             conn.tls = stream
             self._log(f"{host} 经二级代理 {proxy.host}:{proxy.port}", level="Debug")
             return conn
+        except ProxyError:
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    writer.close()
+            raise
+        except (OSError, asyncio.TimeoutError, ssl.SSLError) as exc:
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    writer.close()
+            raise ProxyError(
+                502, f"经二级代理连接 {host}:{port} 失败（{type(exc).__name__}）"
+            ) from exc
         except BaseException:
             if writer is not None:
                 with contextlib.suppress(Exception):
@@ -1278,7 +1328,12 @@ class GhxServer:
                         return conn, errors
                     errors.append(f"{ip}: {exc}".strip(": "))
                     self.stats.failures += 1
-                    self._note_failure(host, ip, str(exc))
+                    penalty = (
+                        config.FAILURE_COOLDOWN_MAX
+                        if self._cert_failure(exc)
+                        else None
+                    )
+                    self._note_failure(host, ip, str(exc), penalty=penalty)
                     self._log(f"{host} 的 {ip} 连接失败：{exc}", level="Debug")
                 launch(width)
             return None, errors
@@ -1292,6 +1347,11 @@ class GhxServer:
                     if isinstance(leftover, Conn):
                         with contextlib.suppress(Exception):
                             await leftover.close()
+    @staticmethod
+    def _cert_failure(exc: BaseException) -> bool:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        return isinstance(exc, ProxyError) and "证书" in str(exc)
     async def _dial(
         self,
         host: str,
@@ -1301,37 +1361,56 @@ class GhxServer:
         cfg: config.DomainConfig,
     ) -> Conn:
         loop = asyncio.get_running_loop()
-        started = loop.time()
-        writer = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port), config.CONNECT_TIMEOUT
-            )
-            self._tune_socket(writer)
-            conn = Conn(reader, writer)
-            conn.host, conn.port, conn.peer_ip = host, port, ip
-            conn.created = time.monotonic()
-            if not tls:
+        sni = cfg.sni_for(host, ip) if tls else None
+        attempts: list[str | None] = [sni]
+        if tls and not sni:
+            attempts.append(host)
+        last_exc: BaseException | None = None
+        for index, server_name in enumerate(attempts):
+            started = loop.time()
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(ip, port), config.CONNECT_TIMEOUT
+                )
+                self._tune_socket(writer)
+                conn = Conn(reader, writer)
+                conn.host, conn.port, conn.peer_ip = host, port, ip
+                conn.created = time.monotonic()
+                if not tls:
+                    self._note_success(host, ip, (loop.time() - started) * 1000)
+                    return conn
+                stream = TlsStream(
+                    reader,
+                    writer,
+                    self.certs.client_context(),
+                    server_side=False,
+                    server_hostname=server_name,
+                )
+                await stream.handshake(config.TLS_HANDSHAKE_TIMEOUT)
+                self._verify_peer(stream, host, cfg)
+                conn.tls = stream
                 self._note_success(host, ip, (loop.time() - started) * 1000)
                 return conn
-            sni = cfg.sni_for(host, ip)
-            stream = TlsStream(
-                reader,
-                writer,
-                self.certs.client_context(),
-                server_side=False,
-                server_hostname=sni,
-            )
-            await stream.handshake(config.TLS_HANDSHAKE_TIMEOUT)
-            self._verify_peer(stream, host, cfg)
-            conn.tls = stream
-            self._note_success(host, ip, (loop.time() - started) * 1000)
-            return conn
-        except BaseException:
-            if writer is not None:
-                with contextlib.suppress(Exception):
-                    writer.close()
-            raise
+            except (ssl.SSLError, ProxyError) as exc:
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                last_exc = exc
+                retryable = isinstance(exc, ssl.SSLError) or self._cert_failure(exc)
+                if index + 1 < len(attempts) and retryable:
+                    self._log(
+                        f"{host} 的 {ip} 未带服务名时握手失败，按域名重试一次",
+                        level="Debug",
+                    )
+                    continue
+                raise
+            except BaseException:
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                raise
+        raise last_exc or ConnectionError("TLS 连接失败")
     @staticmethod
     def _tune_socket(writer) -> None:
         sock = writer.get_extra_info("socket")
@@ -1352,12 +1431,14 @@ class GhxServer:
         note = getattr(self.resolver, "note_success", None)
         if note is not None:
             note(host, ip, latency)
-    def _note_failure(self, host: str, ip: str, reason: str = "") -> None:
+    def _note_failure(
+        self, host: str, ip: str, reason: str = "", *, penalty: float | None = None
+    ) -> None:
         if not self.domain_set.match(host):
             return
         note = getattr(self.resolver, "note_failure", None)
         if note is not None:
-            note(host, ip, reason, quiet=True)
+            note(host, ip, reason, quiet=True, penalty=penalty)
     def _kick_refresh(self, host: str) -> None:
         refresh = getattr(self.resolver, "refresh", None)
         if refresh is None or self._closing or not host:
@@ -1591,6 +1672,7 @@ class GhxServer:
         return "\n".join(
             [
                 "function FindProxyForURL(url, host){",
+                "    host = host.toLowerCase();",
                 f"    var ghx = '{proxy}';",
                 *rules,
                 "    return 'DIRECT';",

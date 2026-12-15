@@ -1,3 +1,4 @@
+from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
@@ -21,6 +22,8 @@ def quietly(what: str, fn, *args, **kwargs):
     except Exception as exc:
         logfile.debug(f"{what}：{exc.__class__.__name__}: {exc}", category="GHX")
         return None
+async def _in_thread(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: fn(*args))
 async def aquietly(what: str, fn_or_coro, *args, **kwargs) -> None:
     try:
         coro = fn_or_coro(*args, **kwargs) if (args or kwargs) else fn_or_coro
@@ -77,10 +80,10 @@ class Engine(threading.Thread):
         config.HOME_DIR.mkdir(parents=True, exist_ok=True)
         logfile.write(f"开始加速（{APP_TITLE} {config.VERSION}）", category="GHX")
         self.certs = CertService(self.domain_set)
-        await asyncio.to_thread(self.certs.ensure_ca)
-        await asyncio.to_thread(self.certs.prewarm)
-        await asyncio.to_thread(self.certs.server_context)
-        await asyncio.to_thread(self.certs.install_trust)
+        await _in_thread(self.certs.ensure_ca)
+        await _in_thread(self.certs.prewarm)
+        await _in_thread(self.certs.server_context)
+        await _in_thread(self.certs.install_trust)
         if self._stop_requested:
             await self._cleanup()
             return
@@ -123,7 +126,7 @@ class Engine(threading.Thread):
         self.bus.put(("proxy_state", ("listening", self.ports, self.uid)))
         if config.DNS_CHECK:
             self._spawn(self._check_dns())
-        await asyncio.to_thread(self._take_over)
+        await _in_thread(self._take_over)
         if self.mode not in ("hosts", "dns"):
             await self.server.proxy_only()
             self.ports = dict(self.server.ports)
@@ -204,7 +207,7 @@ class Engine(threading.Thread):
             return preference
         return "hosts" if can_hosts else "pac"
     async def _start_dns_intercept(self) -> None:
-        snapshot = await asyncio.to_thread(syscfg.dns_snapshot)
+        snapshot = await _in_thread(syscfg.dns_snapshot)
         if not snapshot:
             self._log("读不到网卡 DNS，DNS 拦截不可用，改用 PAC", level="Warn")
             self.bus.put(
@@ -231,7 +234,7 @@ class Engine(threading.Thread):
             return
         self._dns_snapshot = snapshot
         quietly("保存状态文件", syscfg.save_state, self._state_payload())
-        if not await asyncio.to_thread(syscfg.dns_apply, snapshot):
+        if not await _in_thread(syscfg.dns_apply, snapshot):
             await self.dns_server.stop()
             self.dns_server = None
             self._dns_snapshot = None
@@ -386,7 +389,7 @@ class Engine(threading.Thread):
         logfile.write("停止加速", category="GHX")
         if self.resolver is not None:
             quietly("停止域名优选", self.resolver.shutdown)
-        await aquietly("还原系统设置", asyncio.to_thread(self._restore))
+        await aquietly("还原系统设置", _in_thread(self._restore))
         if self.dns_server is not None:
             await aquietly("停止 DNS 拦截", self.dns_server.stop())
             self.dns_server = None

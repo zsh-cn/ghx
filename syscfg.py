@@ -37,7 +37,8 @@ def _read_hosts() -> tuple[str, str]:
     return raw.decode("latin-1"), "latin-1"
 def _write_hosts(text: str, encoding: str) -> None:
     try:
-        HOSTS_PATH.write_text(text, encoding=encoding, newline="")
+        with open(HOSTS_PATH, "w", encoding=encoding, newline="") as handle:
+            handle.write(text)
     except PermissionError as exc:
         raise HostsError("没有写入 hosts 的权限，请以管理员身份运行") from exc
     except OSError as exc:

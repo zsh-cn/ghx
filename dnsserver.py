@@ -1,12 +1,13 @@
 from __future__ import annotations
 import asyncio
 import contextlib
+import ipaddress
 import socket
 import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import config
-from dnsclient import DnsError, _skip_name
+from dnsclient import DnsError, _same_address, _skip_name
 INTERCEPT_ADDRESS = "127.0.0.1"
 INTERCEPT_TTL = 60
 FALLBACK_UPSTREAMS: tuple[str, ...] = ("223.5.5.5", "119.29.29.29")
@@ -65,7 +66,10 @@ class _UdpProtocol(asyncio.DatagramProtocol):
     def connection_made(self, transport) -> None:
         self.transport = transport
     def datagram_received(self, data: bytes, addr) -> None:
-        asyncio.create_task(self.server._serve_udp(data, addr, self.transport))
+        task = asyncio.create_task(self.server._serve_udp(data, addr, self.transport))
+        task.add_done_callback(
+            lambda done: done.exception() if not done.cancelled() else None
+        )
 class DnsInterceptor:
     def __init__(
         self,
@@ -98,10 +102,13 @@ class DnsInterceptor:
         for item in upstreams:
             text = str(item or "").strip()
             try:
-                socket.inet_aton(text)
-            except OSError:
+                addr = ipaddress.ip_address(text)
+            except ValueError:
                 continue
-            if text.startswith("127.") or text in seen:
+            if addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+                continue
+            text = str(addr)
+            if text in seen:
                 continue
             seen.add(text)
             result.append(text)
@@ -206,7 +213,8 @@ class DnsInterceptor:
         return None
     async def _forward_one(self, upstream: str, query: bytes) -> bytes:
         loop = asyncio.get_running_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        family = socket.AF_INET6 if ":" in upstream else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
         sock.setblocking(False)
         try:
             await loop.sock_sendto(sock, query, (upstream, 53))
@@ -215,9 +223,11 @@ class DnsInterceptor:
                 left = deadline - loop.time()
                 if left <= 0:
                     raise asyncio.TimeoutError
-                data, _addr = await asyncio.wait_for(
+                data, addr = await asyncio.wait_for(
                     loop.sock_recvfrom(sock, 4096), left
                 )
+                if addr and not _same_address(str(addr[0]), upstream):
+                    continue
                 if len(data) >= 12 and data[:2] == query[:2]:
                     return data
         finally:

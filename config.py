@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -44,7 +44,7 @@ MAX_HEADER = 64 * 1024
 BUF_SIZE = 128 * 1024
 CLIENT_IDLE_TIMEOUT = 120.0
 HEAD_TIMEOUT = 30.0
-CONNECT_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 8.0
 SPEED_CONNECT_TIMEOUT = 5.0
 DNS_RESOLVE_TIMEOUT = 4.0
 TLS_HANDSHAKE_TIMEOUT = 10.0
@@ -82,11 +82,11 @@ DEFAULT_DNS_SERVERS: tuple[str, ...] = (
 )
 DNS_SERVERS: tuple[str, ...] = DEFAULT_DNS_SERVERS
 DNS_FALLBACK_SYSTEM = True
-DNS_CHECK = True
+DNS_CHECK = False
 MODE = "auto"
 LOG_LEVEL = "Info"
 LOG_MAX_BYTES = 1024 * 1024
-RETRY_ATTEMPTS = 3
+RETRY_ATTEMPTS = 2
 RETRY_POOL_FREE = 2
 RETRY_NON_IDEMPOTENT_POOL = True
 STREAM_REPLAY_MAX = 8 * 1024 * 1024
@@ -114,7 +114,7 @@ CORE_DOMAINS: tuple[str, ...] = (
     "codeload.github.com",
     "objects.githubusercontent.com",
 )
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class DomainConfig:
     tls_sni: bool = False
     tls_sni_pattern: str = ""
@@ -439,6 +439,19 @@ def domain_hints() -> dict[str, tuple[str, ...]]:
         if name and addresses:
             hints[name] = tuple(addresses)
     return hints
+_BUILTIN_CONFIG_ITEMS: list[tuple[DomainPattern, DomainConfig]] = []
+def _builtin_config_for(host: str) -> DomainConfig:
+    if not _BUILTIN_CONFIG_ITEMS:
+        _BUILTIN_CONFIG_ITEMS.extend(
+            sorted(
+                ((DomainPattern(text), cfg) for text, cfg in DOMAIN_CONFIGS.items()),
+                key=lambda item: item[0].key,
+            )
+        )
+    for pattern, cfg in _BUILTIN_CONFIG_ITEMS:
+        if pattern.match(host):
+            return cfg
+    return DEFAULT_DOMAIN_CONFIG
 def domain_overrides() -> dict[str, DomainConfig]:
     overrides: dict[str, DomainConfig] = {}
     policy_keys = {
@@ -456,13 +469,21 @@ def domain_overrides() -> dict[str, DomainConfig]:
             continue
         if not policy_keys.intersection(raw):
             continue
-        sni = raw.get("sni", raw.get("tls_sni"))
-        if isinstance(sni, bool):
-            tls_sni, pattern = sni, ""
-        elif sni:
-            tls_sni, pattern = True, str(sni)
+        base = _builtin_config_for(name)
+        if "sni" in raw or "tls_sni" in raw:
+            sni = raw.get("sni", raw.get("tls_sni"))
+            if isinstance(sni, bool):
+                tls_sni, pattern = sni, ""
+            elif sni:
+                tls_sni, pattern = True, str(sni)
+            else:
+                tls_sni, pattern = True, ""
         else:
-            tls_sni, pattern = True, ""
+            tls_sni, pattern = base.tls_sni, base.tls_sni_pattern
+        if "ignore_name_mismatch" in raw:
+            ignore = _as_flag(raw.get("ignore_name_mismatch"))
+        else:
+            ignore = base.tls_ignore_name_mismatch
         try:
             status = int(raw.get("status") or 0)
         except (TypeError, ValueError):
@@ -471,7 +492,7 @@ def domain_overrides() -> dict[str, DomainConfig]:
         overrides[name] = DomainConfig(
             tls_sni=tls_sni,
             tls_sni_pattern=pattern,
-            tls_ignore_name_mismatch=_as_flag(raw.get("ignore_name_mismatch", False)),
+            tls_ignore_name_mismatch=ignore,
             status=max(0, min(599, status)),
             content_type=str(raw.get("content_type") or ""),
             content_value=str(content or ""),

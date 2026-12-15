@@ -62,7 +62,7 @@ def _valid_endpoint(value: str) -> bool:
             return False
         return bool(parts.netloc)
     try:
-        return ipaddress.ip_address(value).version == 4
+        return ipaddress.ip_address(value).version in (4, 6)
     except ValueError:
         return False
 def _clean_servers(raw: object) -> list[str]:

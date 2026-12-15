@@ -49,7 +49,7 @@ class DomainResolver:
         self._addresses: dict[str, list[str]] = {}
         self._domain_address: dict[tuple[str, str], float] = {}
         self._elapsed: dict[tuple[str, int], tuple[float | None, float]] = {}
-        self._tls_elapsed: dict[tuple[str, int], tuple[float | None, float]] = {}
+        self._tls_elapsed: dict[tuple[str, str, int], tuple[float | None, float]] = {}
         self._health: dict[tuple[str, str], _IpHealth] = {}
         self._best: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -208,7 +208,7 @@ class DomainResolver:
         health.cooldown = time.monotonic() + cooldown
         for key in [k for k in self._elapsed if k[0] == ip]:
             self._elapsed.pop(key, None)
-        for key in [k for k in self._tls_elapsed if k[0] == ip]:
+        for key in [k for k in self._tls_elapsed if k[1] == ip]:
             self._tls_elapsed.pop(key, None)
         order = self._addresses.get(host)
         if order and ip in order:
@@ -241,8 +241,10 @@ class DomainResolver:
             add(ip)
         for ip in resolved:
             add(ip)
+        now = time.monotonic()
         for ip in self._addresses.get(host, ()):
-            add(ip)
+            if self._domain_address.get((host, ip), 0.0) > now:
+                add(ip)
         for ip in config.BUILTIN_HINTS.get(host, ()):
             add(ip)
         return ordered
@@ -335,7 +337,7 @@ class DomainResolver:
             best = ordered[0] if weight(ordered[0])[0] == 0 else ""
             if best:
                 self._best[host] = best
-            ordered = ordered[: max(int(config.MAX_CANDIDATES), limit)]
+            ordered = ordered[: max(2, int(config.MAX_CANDIDATES))]
             previous_order = self._addresses.get(host)
             self._addresses[host] = ordered
             self.endpoints.add(host)
@@ -382,41 +384,53 @@ class DomainResolver:
         ctx = self._tls_ctx
         if ctx is None:
             return None
-        key = (ip, port)
+        key = (host, ip, port)
         now = time.monotonic()
         hit = self._tls_elapsed.get(key)
         if hit is not None and now < hit[1]:
             return hit[0]
         cfg = self.domain_set.config_or_default(host)
         started = time.perf_counter()
-        writer = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port), config.SPEED_CONNECT_TIMEOUT
-            )
-            stream = TlsStream(
-                reader,
-                writer,
-                ctx,
-                server_side=False,
-                server_hostname=cfg.sni_for(host, ip),
-            )
-            await stream.handshake(min(config.TLS_HANDSHAKE_TIMEOUT, 3.0))
-            names = certmod.cert_names(stream.peer_cert())
-            if not names:
-                raise ValueError("没有提供证书")
-            if not certmod.verify_peer(names, host, cfg.tls_ignore_name_mismatch):
-                raise ValueError("证书与域名不符")
-        except (asyncio.TimeoutError, OSError, ssl.SSLError, ValueError):
-            self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
-            return None
-        finally:
-            if writer is not None:
-                with contextlib.suppress(Exception):
-                    writer.close()
-        elapsed = (time.perf_counter() - started) * 1000.0
-        self._tls_elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
-        return elapsed
+        sni = cfg.sni_for(host, ip)
+        attempts: list[str | None] = [sni]
+        if not sni:
+            attempts.append(host)
+        for index, server_name in enumerate(attempts):
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(ip, port), config.SPEED_CONNECT_TIMEOUT
+                )
+                stream = TlsStream(
+                    reader,
+                    writer,
+                    ctx,
+                    server_side=False,
+                    server_hostname=server_name,
+                )
+                await stream.handshake(min(config.TLS_HANDSHAKE_TIMEOUT, 3.0))
+                names = certmod.cert_names(stream.peer_cert())
+                if not names:
+                    raise ValueError("没有提供证书")
+                if not certmod.verify_peer(names, host, cfg.tls_ignore_name_mismatch):
+                    raise ValueError("证书与域名不符")
+            except (ssl.SSLError, ValueError):
+                if index + 1 < len(attempts):
+                    continue
+                self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
+                return None
+            except (asyncio.TimeoutError, OSError):
+                self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
+                return None
+            finally:
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+            elapsed = (time.perf_counter() - started) * 1000.0
+            self._tls_elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
+            return elapsed
+        self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
+        return None
     async def _measure(
         self,
         host: str,
@@ -494,7 +508,7 @@ class DomainResolver:
             port = self.port_for(host, config.HTTPS_PORT_BASE)
             latency = None
             if best:
-                tls_hit = self._tls_elapsed.get((best, port))
+                tls_hit = self._tls_elapsed.get((host, best, port))
                 if tls_hit is not None and tls_hit[0] is not None and tls_hit[1] > now:
                     latency = tls_hit[0]
                 if latency is None:
