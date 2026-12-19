@@ -1,4 +1,6 @@
 from __future__ import annotations
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +78,35 @@ class SafeNameTest(unittest.TestCase):
         self.assertEqual(certs._safe_name("a:b*c"), "a_b_c")
     def test_empty_falls_back(self) -> None:
         self.assertEqual(certs._safe_name("..."), certs.FALLBACK_NAME)
+@unittest.skipUnless(certs.find_openssl(), "需要 openssl 才能签发测试证书")
+class PermissionTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 的 ACL")
+    def test_current_user_sid_is_available(self) -> None:
+        sid = certs._current_user_sid()
+        self.assertTrue(sid and sid.startswith("S-1-"), sid)
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 的 ACL")
+    def test_harden_survives_wrong_username_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "key.pem"
+            path.write_text("secret", encoding="ascii")
+            with mock.patch.dict("os.environ", {"USERNAME": "WrongUserNameForTest"}):
+                certs._harden(path)
+            self.assertTrue(certs._readable(path))
+            self.assertEqual(path.read_text(encoding="ascii"), "secret")
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 的 ACL")
+    def test_repair_access_recovers_locked_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "key.pem"
+            path.write_text("secret", encoding="ascii")
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", "SYSTEM:F"],
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertTrue(certs._repair_access(path))
+            self.assertTrue(certs._readable(path))
+
+
 @unittest.skipUnless(certs.find_openssl(), "需要 openssl 才能签发测试证书")
 class IssuanceTest(unittest.TestCase):
     def setUp(self) -> None:

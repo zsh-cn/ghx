@@ -110,6 +110,10 @@ class Settings:
     speed_timeout: float = 5.0
     refresh_interval: float = 30.0
     retry_attempts: int = 2
+    retry_non_idempotent: bool = True
+    retry_budget: float = 20.0
+    hedge_response: bool = False
+    buffer_response_kb: int = 64
     hedge: bool = True
     failure_cooldown: float = 30.0
     max_replay_kb: int = 64
@@ -143,6 +147,12 @@ class Settings:
         self.speed_timeout = _clamp(self.speed_timeout, 1.0, 15.0, 5.0)
         self.refresh_interval = _clamp(self.refresh_interval, 10.0, 600.0, 30.0)
         self.retry_attempts = _clamp(self.retry_attempts, 1, 5, 2, integer=True)
+        self.retry_non_idempotent = bool(self.retry_non_idempotent)
+        self.retry_budget = _clamp(self.retry_budget, 0.0, 120.0, 20.0)
+        self.hedge_response = bool(self.hedge_response)
+        self.buffer_response_kb = _clamp(
+            self.buffer_response_kb, 0, 1024, 64, integer=True
+        )
         self.hedge = bool(self.hedge)
         self.failure_cooldown = _clamp(self.failure_cooldown, 5.0, 300.0, 30.0)
         self.max_replay_kb = _clamp(self.max_replay_kb, 0, 1024, 64, integer=True)
@@ -185,6 +195,10 @@ class Settings:
         config.SPEED_CONNECT_TIMEOUT = self.speed_timeout
         config.REFRESH_INTERVAL = self.refresh_interval
         config.RETRY_ATTEMPTS = self.retry_attempts
+        config.RETRY_NON_IDEMPOTENT_POOL = self.retry_non_idempotent
+        config.RETRY_BUDGET = self.retry_budget
+        config.HEDGE_RESPONSE = self.hedge_response
+        config.BUFFER_RESPONSE_MAX = self.buffer_response_kb * 1024
         config.HEDGE_DELAY = 0.3 if self.hedge else 0.0
         config.HEDGE_WIDTH = 2 if self.hedge else 1
         config.FAILURE_COOLDOWN = self.failure_cooldown
@@ -220,6 +234,10 @@ def from_mapping(payload: dict | None) -> Settings:
         speed_timeout=data.get("speed_timeout", 5.0),
         refresh_interval=data.get("refresh_interval", 30.0),
         retry_attempts=data.get("retry_attempts", 2),
+        retry_non_idempotent=_as_bool(data.get("retry_non_idempotent", True)),
+        retry_budget=data.get("retry_budget", 20.0),
+        hedge_response=_as_bool(data.get("hedge_response", False), False),
+        buffer_response_kb=data.get("buffer_response_kb", 64),
         hedge=_as_bool(data.get("hedge", True)),
         failure_cooldown=data.get("failure_cooldown", 30.0),
         max_replay_kb=data.get("max_replay_kb", 64),

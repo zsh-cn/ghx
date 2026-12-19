@@ -7,7 +7,7 @@ import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import config
-from dnsclient import DnsError, _same_address, _skip_name
+from dnsclient import DnsError, _UdpClient, _same_address, _skip_name
 INTERCEPT_ADDRESS = "127.0.0.1"
 INTERCEPT_TTL = 60
 FALLBACK_UPSTREAMS: tuple[str, ...] = ("223.5.5.5", "119.29.29.29")
@@ -214,24 +214,21 @@ class DnsInterceptor:
     async def _forward_one(self, upstream: str, query: bytes) -> bytes:
         loop = asyncio.get_running_loop()
         family = socket.AF_INET6 if ":" in upstream else socket.AF_INET
-        sock = socket.socket(family, socket.SOCK_DGRAM)
-        sock.setblocking(False)
+        client = await _UdpClient.open(family)
         try:
-            await loop.sock_sendto(sock, query, (upstream, 53))
+            client.sendto(query, (upstream, 53))
             deadline = loop.time() + QUERY_TIMEOUT
             while True:
                 left = deadline - loop.time()
                 if left <= 0:
                     raise asyncio.TimeoutError
-                data, addr = await asyncio.wait_for(
-                    loop.sock_recvfrom(sock, 4096), left
-                )
+                data, addr = await client.recvfrom(left)
                 if addr and not _same_address(str(addr[0]), upstream):
                     continue
                 if len(data) >= 12 and data[:2] == query[:2]:
                     return data
         finally:
-            sock.close()
+            client.close()
     async def _handle_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             while not self._closing:

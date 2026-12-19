@@ -117,7 +117,8 @@ class _Origin:
                         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
                         b"Connection: keep-alive\r\n\r\nhello"
                     )
-                await writer.drain()
+                with contextlib.suppress(ConnectionError, OSError):
+                    await writer.drain()
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
@@ -242,6 +243,33 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         responses = await self._session(1, "/chunked")
         self.assertIn(b"Transfer-Encoding: chunked", responses[0])
         self.assertTrue(responses[0].endswith(b"0\r\n\r\n"))
+    async def test_eof_body_finishes_cleanly(self) -> None:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.ports["https"], ssl=ctx, server_hostname="test.local"
+        )
+        try:
+            writer.write(f"GET /eof HTTP/1.1\r\n{self._host()}\r\n".encode())
+            await writer.drain()
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(reader.read(4096), 1)
+                except asyncio.TimeoutError:
+                    self.fail(f"timeout, got={b''.join(chunks)!r}")
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            data = b"".join(chunks)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                writer.transport.abort()
+            await asyncio.sleep(0.05)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data)
+        self.assertTrue(data.endswith(b"bye"), data)
     async def test_pool_reuses_upstream_between_clients(self) -> None:
         await self._session(1)
         for _ in range(50):

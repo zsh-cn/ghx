@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -89,8 +89,14 @@ LOG_MAX_BYTES = 1024 * 1024
 RETRY_ATTEMPTS = 2
 RETRY_POOL_FREE = 2
 RETRY_NON_IDEMPOTENT_POOL = True
+RETRY_BUDGET = 20.0
+HEDGE_RESPONSE = False
+HEDGE_RESPONSE_DELAY = 0.8
+BUFFER_RESPONSE_MAX = 64 * 1024
 STREAM_REPLAY_MAX = 8 * 1024 * 1024
 UPSTREAM_PROBE_TIMEOUT = 0.1
+UPSTREAM_REUSE_PROBE_IDLE = 0.5
+UPSTREAM_REUSE_PROBE_TIMEOUT = 0.05
 KICK_REFRESH_MIN_INTERVAL = 10.0
 HEDGE_DELAY = 0.3
 HEDGE_WIDTH = 2

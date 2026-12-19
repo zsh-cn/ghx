@@ -285,22 +285,25 @@ def open_settings(app) -> None:
     buttons.pack(side="bottom", fill="x", pady=(12, 0))
     wrap = ttk.Frame(outer)
     wrap.pack(side="top", fill="both", expand=True)
+    wrap.columnconfigure(0, weight=1)
+    wrap.rowconfigure(0, weight=1)
     canvas = tk.Canvas(wrap, highlightthickness=0, bg=app._palette["bg"])
     scroll = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=scroll.set)
-    scroll.pack(side="right", fill="y")
-    canvas.pack(side="left", fill="both", expand=True)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    scroll.grid(row=0, column=1, sticky="ns")
     body = ttk.Frame(canvas)
     window = canvas.create_window((0, 0), window=body, anchor="nw")
     def _sync_scroll(_event=None) -> None:
-        canvas.itemconfigure(window, width=canvas.winfo_width())
+        width = max(1, canvas.winfo_width())
+        canvas.itemconfigure(window, width=width)
         canvas.configure(scrollregion=canvas.bbox("all"))
         if canvas.yview() == (0.0, 1.0):
             with contextlib.suppress(tk.TclError):
-                scroll.pack_forget()
+                scroll.grid_remove()
         else:
             with contextlib.suppress(tk.TclError):
-                scroll.pack(side="right", fill="y")
+                scroll.grid()
     body.bind("<Configure>", _sync_scroll)
     canvas.bind("<Configure>", _sync_scroll)
     def _on_wheel(event) -> None:
@@ -330,6 +333,8 @@ def open_settings(app) -> None:
         "measure_concurrency": tk.StringVar(value=str(app.settings.measure_concurrency)),
         "refresh_interval": tk.StringVar(value=f"{app.settings.refresh_interval:g}"),
         "retry_attempts": tk.StringVar(value=str(app.settings.retry_attempts)),
+        "retry_budget": tk.StringVar(value=f"{app.settings.retry_budget:g}"),
+        "buffer_response_kb": tk.StringVar(value=str(app.settings.buffer_response_kb)),
         "failure_cooldown": tk.StringVar(value=f"{app.settings.failure_cooldown:g}"),
         "socket_buffer_kb": tk.StringVar(value=str(app.settings.socket_buffer_kb)),
         "response_timeout": tk.StringVar(value=f"{app.settings.response_timeout:g}"),
@@ -341,6 +346,8 @@ def open_settings(app) -> None:
         value="0.0.0.0（局域网共享）" if app.settings.proxy_host == "0.0.0.0" else "127.0.0.1（仅本机）"
     )
     hedge_var = tk.BooleanVar(value=app.settings.hedge)
+    hedge_resp_var = tk.BooleanVar(value=app.settings.hedge_response)
+    retry_non_idem_var = tk.BooleanVar(value=app.settings.retry_non_idempotent)
     fallback_var = tk.BooleanVar(value=app.settings.dns_fallback)
     dns_check_var = tk.BooleanVar(value=app.settings.dns_check)
     pool_var = tk.BooleanVar(value=app.settings.pool)
@@ -401,6 +408,8 @@ def open_settings(app) -> None:
         ("measure_concurrency", "测速并发", "路"),
         ("refresh_interval", "自动刷新间隔", "秒"),
         ("retry_attempts", "失败重试次数", "次"),
+        ("retry_budget", "重试时间预算（0=不限）", "秒"),
+        ("buffer_response_kb", "小响应缓冲上限（0=关闭）", "KB"),
         ("failure_cooldown", "失败冷却", "秒"),
         ("response_timeout", "首字节超时", "秒"),
         ("socket_buffer_kb", "套接字缓冲（0=系统自动）", "KB"),
@@ -473,6 +482,18 @@ def open_settings(app) -> None:
         row=row, column=0, columnspan=6, sticky="w", pady=(2, 2)
     )
     row += 1
+    ttk.Checkbutton(
+        body,
+        text="响应较慢时双路上游竞速（仅幂等请求，会增加上游流量）",
+        variable=hedge_resp_var,
+    ).grid(row=row, column=0, columnspan=6, sticky="w", pady=(2, 2))
+    row += 1
+    ttk.Checkbutton(
+        body,
+        text="允许重试非幂等请求（POST 等，可能重复提交）",
+        variable=retry_non_idem_var,
+    ).grid(row=row, column=0, columnspan=6, sticky="w", pady=(2, 2))
+    row += 1
     auto_var = tk.BooleanVar(value=app.settings.auto_accelerate)
     ttk.Checkbutton(
         body, text="启动程序时自动开始加速", variable=auto_var
@@ -521,6 +542,12 @@ def open_settings(app) -> None:
                 "speed_timeout": read_float("speed_timeout", "测速超时", 1, 15),
                 "refresh_interval": read_float("refresh_interval", "自动刷新间隔", 10, 600),
                 "retry_attempts": read_int("retry_attempts", "失败重试次数", 1, 5),
+                "retry_non_idempotent": retry_non_idem_var.get(),
+                "retry_budget": read_float("retry_budget", "重试时间预算", 0, 120),
+                "hedge_response": hedge_resp_var.get(),
+                "buffer_response_kb": read_int(
+                    "buffer_response_kb", "小响应缓冲上限", 0, 1024
+                ),
                 "hedge": hedge_var.get(),
                 "failure_cooldown": read_float("failure_cooldown", "失败冷却", 5, 300),
                 "response_timeout": read_float("response_timeout", "首字节超时", 3, 120),
@@ -570,6 +597,7 @@ def open_settings(app) -> None:
     )
     dialog.update_idletasks()
     canvas.configure(height=min(body.winfo_reqheight(), int(420 * app._ui_scale)))
+    _sync_scroll()
     app._place_dialog(
         dialog, 600, 480, max_height=dialog.winfo_screenheight() - 160
     )

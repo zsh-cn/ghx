@@ -6,6 +6,8 @@ import config
 BUF_SIZE = config.BUF_SIZE
 class NotTlsError(Exception):
     pass
+class PeerClosedError(ConnectionError):
+    pass
 MAX_TLS_RECORD = 16 * 1024 + 2048
 def parse_client_hello(data: bytes) -> tuple[bool, str]:
     if len(data) < 5:
@@ -88,7 +90,17 @@ def _read_sni(body: bytes) -> str:
         pos += ext_len
     return ""
 class TlsStream:
-    __slots__ = ("reader", "writer", "ctx", "_incoming", "_outgoing", "_obj", "_eof", "_pending")
+    __slots__ = (
+        "reader",
+        "writer",
+        "ctx",
+        "_incoming",
+        "_outgoing",
+        "_obj",
+        "_eof",
+        "_pending",
+        "_close_reason",
+    )
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -114,9 +126,13 @@ class TlsStream:
         )
         self._eof = False
         self._pending = bytearray()
+        self._close_reason = ""
     @property
     def buffered(self) -> int:
         return len(self._pending)
+    @property
+    def close_reason(self) -> str:
+        return self._close_reason
     async def _flush(self) -> None:
         data = self._outgoing.read()
         if data:
@@ -142,9 +158,24 @@ class TlsStream:
         if self._eof:
             return False
         read = self.reader.read(BUF_SIZE)
-        chunk = await (asyncio.wait_for(read, timeout) if timeout else read)
+        try:
+            chunk = await (asyncio.wait_for(read, timeout) if timeout else read)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+            self._eof = True
+            self._close_reason = "reset"
+            with contextlib.suppress(Exception):
+                self._incoming.write_eof()
+            raise ConnectionResetError(f"上游连接被重置：{exc}") from exc
+        except OSError as exc:
+            self._eof = True
+            self._close_reason = "reset"
+            with contextlib.suppress(Exception):
+                self._incoming.write_eof()
+            raise ConnectionResetError(f"上游连接异常：{exc}") from exc
         if not chunk:
             self._eof = True
+            if self._close_reason != "reset":
+                self._close_reason = "closed"
             self._incoming.write_eof()
             return False
         self._incoming.write(chunk)
@@ -174,20 +205,39 @@ class TlsStream:
                 data = self._obj.read(size)
                 if data:
                     return data
-                if self._eof:
-                    return b""
-                await self._flush()
-                if not await self._feed(None):
-                    with contextlib.suppress(Exception):
-                        return self._obj.read(size)
-                    return b""
+                self._eof = True
+                if self._close_reason != "reset":
+                    self._close_reason = "closed"
+                return b""
             except ssl.SSLWantReadError:
                 await self._flush()
                 await self._feed(None)
             except ssl.SSLWantWriteError:
                 await self._flush()
-            except (ssl.SSLEOFError, ssl.SSLZeroReturnError, OSError):
+            except ssl.SSLZeroReturnError:
+                self._eof = True
+                self._close_reason = "closed"
                 return b""
+            except ssl.SSLEOFError as exc:
+                if self._eof:
+                    if self._close_reason != "reset":
+                        self._close_reason = "closed"
+                    return b""
+                self._eof = True
+                self._close_reason = "reset"
+                raise ConnectionResetError("TLS 连接被对端中断") from exc
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                self._eof = True
+                self._close_reason = "reset"
+                raise
+            except ssl.SSLError as exc:
+                self._eof = True
+                self._close_reason = "reset"
+                raise ConnectionResetError(f"TLS 连接异常：{exc}") from exc
+            except OSError as exc:
+                self._eof = True
+                self._close_reason = "reset"
+                raise ConnectionResetError(f"连接异常：{exc}") from exc
     async def write(self, data: bytes, *, flush: bool = True) -> None:
         if not data:
             return
@@ -237,6 +287,7 @@ class Conn:
         "pooled",
         "uses",
         "created",
+        "last_used",
     )
     def __init__(
         self,
@@ -255,6 +306,7 @@ class Conn:
         self.pooled = False
         self.uses = 0
         self.created = 0.0
+        self.last_used = 0.0
     @property
     def peer(self) -> str:
         info = self.writer.get_extra_info("peername")
@@ -296,7 +348,7 @@ class Conn:
                 self._buf.clear()
                 if data:
                     return data
-                raise ConnectionResetError("连接已关闭")
+                raise PeerClosedError("连接已关闭")
     async def read_some(self, size: int = BUF_SIZE, timeout: float | None = None) -> bytes:
         if self._buf:
             data = bytes(self._buf[:size])

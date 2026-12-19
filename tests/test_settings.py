@@ -16,6 +16,10 @@ _ATTRS = (
     "SPEED_CONNECT_TIMEOUT",
     "REFRESH_INTERVAL",
     "RETRY_ATTEMPTS",
+    "RETRY_NON_IDEMPOTENT_POOL",
+    "RETRY_BUDGET",
+    "HEDGE_RESPONSE",
+    "BUFFER_RESPONSE_MAX",
     "HEDGE_DELAY",
     "HEDGE_WIDTH",
     "FAILURE_COOLDOWN",
@@ -186,3 +190,27 @@ class ProxyListenTest(unittest.TestCase):
     def test_http_to_https_roundtrip(self) -> None:
         self.assertTrue(settings.from_mapping({"http_to_https": True}).http_to_https)
         self.assertFalse(settings.defaults().http_to_https)
+    def test_retry_optimization_defaults(self) -> None:
+        current = settings.defaults()
+        self.assertTrue(current.retry_non_idempotent)
+        self.assertEqual(current.retry_budget, 20.0)
+        self.assertFalse(current.hedge_response)
+        self.assertEqual(current.buffer_response_kb, 64)
+    def test_retry_optimization_apply_and_clamp(self) -> None:
+        loaded = settings.from_mapping(
+            {
+                "retry_non_idempotent": "false",
+                "retry_budget": 999,
+                "hedge_response": "true",
+                "buffer_response_kb": -5,
+            }
+        )
+        self.assertFalse(loaded.retry_non_idempotent)
+        self.assertEqual(loaded.retry_budget, 120.0)
+        self.assertTrue(loaded.hedge_response)
+        self.assertEqual(loaded.buffer_response_kb, 0)
+        loaded.apply()
+        self.assertFalse(config.RETRY_NON_IDEMPOTENT_POOL)
+        self.assertEqual(config.RETRY_BUDGET, 120.0)
+        self.assertTrue(config.HEDGE_RESPONSE)
+        self.assertEqual(config.BUFFER_RESPONSE_MAX, 0)

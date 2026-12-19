@@ -365,6 +365,388 @@ class RetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.server.stats.retries, 1)
         await asyncio.sleep(0.05)
         self.assertEqual(kicks, [("test.local", True)])
+class _ResetUpstream:
+    def __init__(self) -> None:
+        self.conns = 0
+        self.requests = 0
+        self.reset_conns = 0
+        self.interim_conns = 0
+        self.bad_conns = 0
+        self.partial_conns = 0
+        self.delay_first = 0.0
+        self.reset_second_on_first = False
+        self.clean_after_first = False
+        self.server: asyncio.AbstractServer | None = None
+        self.port = 0
+    async def start(self) -> int:
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self.port
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            with contextlib.suppress(Exception):
+                await self.server.wait_closed()
+    async def _handle(self, reader, writer) -> None:
+        self.conns += 1
+        conn_no = self.conns
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                self.requests += 1
+                if conn_no <= self.interim_conns:
+                    writer.write(
+                        b"HTTP/1.1 103 Early Hints\r\n"
+                        b"Link: </style.css>; rel=preload\r\n\r\n"
+                    )
+                    await writer.drain()
+                    writer.transport.abort()
+                    return
+                if conn_no <= self.bad_conns:
+                    writer.write(b"HTTP/1.1 nope\r\n\r\n")
+                    await writer.drain()
+                    return
+                if conn_no <= self.reset_conns or (
+                    self.reset_second_on_first and conn_no == 1 and self.requests >= 2
+                ):
+                    writer.transport.abort()
+                    return
+                if conn_no <= self.partial_conns:
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                        b"Connection: keep-alive\r\n\r\ngo"
+                    )
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
+                    writer.transport.abort()
+                    return
+                length = 0
+                for line in head.split(b"\r\n")[1:]:
+                    name, _, value = line.partition(b":")
+                    if name.strip().lower() == b"content-length":
+                        length = int(value.strip())
+                body = await reader.readexactly(length) if length else b""
+                if self.delay_first and conn_no == 1:
+                    await asyncio.sleep(self.delay_first)
+                payload = b"got:" + body
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                    b"Connection: keep-alive\r\n\r\n" % len(payload) + payload
+                )
+                await writer.drain()
+                if self.clean_after_first and conn_no == 1:
+                    return
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+async def _read_message(reader: asyncio.StreamReader) -> bytes:
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value.strip())
+    body = await asyncio.wait_for(reader.readexactly(length), 5) if length else b""
+    return head + body
+class ResetRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._old = {
+            name: getattr(config, name)
+            for name in (
+                "RETRY_ATTEMPTS",
+                "RETRY_POOL_FREE",
+                "POOL",
+                "UPSTREAM_REUSE_PROBE_IDLE",
+                "UPSTREAM_REUSE_PROBE_TIMEOUT",
+                "POOL_MAX_REQUESTS",
+                "POOL_MAX_AGE",
+                "RETRY_BUDGET",
+                "RETRY_NON_IDEMPOTENT_POOL",
+                "HEDGE_RESPONSE",
+                "HEDGE_RESPONSE_DELAY",
+                "BUFFER_RESPONSE_MAX",
+            )
+        }
+        config.RETRY_ATTEMPTS = 2
+        config.RETRY_POOL_FREE = 2
+        config.POOL = True
+        config.RETRY_BUDGET = 20.0
+        config.RETRY_NON_IDEMPOTENT_POOL = True
+        config.HEDGE_RESPONSE = False
+        config.HEDGE_RESPONSE_DELAY = 0.8
+        config.BUFFER_RESPONSE_MAX = 64 * 1024
+        self.upstream = _ResetUpstream()
+        self.up_port = await self.upstream.start()
+        self.server, _resolver = _make_server()
+        self.ports = await self.server.start(proxy_only=True)
+    async def asyncTearDown(self) -> None:
+        await self.server.stop()
+        await self.upstream.stop()
+        for name, value in self._old.items():
+            setattr(config, name, value)
+    async def _send(self, raw: bytes, *, keep_open: bool = False):
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.ports["proxy"]
+        )
+        writer.write(raw)
+        await writer.drain()
+        if keep_open:
+            return reader, writer
+        try:
+            data = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        return data
+    async def test_get_recovers_after_repeated_upstream_resets(self) -> None:
+        self.upstream.reset_conns = 2
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(self.upstream.conns, 3)
+        self.assertGreaterEqual(self.server.stats.retries, 2)
+    async def test_post_recovers_when_reused_upstream_resets(self) -> None:
+        self.upstream.reset_second_on_first = True
+        host = f"Host: test.local:{self.up_port}\r\n"
+        first = (
+            f"POST http://test.local:{self.up_port}/first HTTP/1.1\r\n{host}"
+            "Content-Length: 3\r\nConnection: keep-alive\r\n\r\nabc"
+        ).encode()
+        second = (
+            f"POST http://test.local:{self.up_port}/second HTTP/1.1\r\n{host}"
+            "Content-Length: 7\r\nConnection: close\r\n\r\npayload"
+        ).encode()
+        reader, writer = await self._send(first, keep_open=True)
+        try:
+            first_reply = await _read_message(reader)
+            self.assertTrue(first_reply.startswith(b"HTTP/1.1 200"))
+            self.assertTrue(first_reply.endswith(b"got:abc"))
+            writer.write(second)
+            await writer.drain()
+            second_reply = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self.assertTrue(second_reply.startswith(b"HTTP/1.1 200"), second_reply[:80])
+        self.assertTrue(second_reply.endswith(b"got:payload"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_interim_response_is_buffered_until_final(self) -> None:
+        self.upstream.interim_conns = 1
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertNotIn(b"103", data)
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_bad_upstream_response_is_retried(self) -> None:
+        self.upstream.bad_conns = 1
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_transient_open_failure_is_retried(self) -> None:
+        real_open = self.server._open_upstream
+        calls = {"n": 0}
+        async def flaky(host, scheme, port, *, skip_pool=False):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise ProxyError(502, "无法连接 test.local（连接重置）", retryable=True)
+            return await real_open(host, scheme, port, skip_pool=skip_pool)
+        self.server._open_upstream = flaky
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(calls["n"], 3)
+        self.assertGreaterEqual(self.server.stats.retries, 2)
+    async def test_non_retryable_open_failure_is_not_retried(self) -> None:
+        real_open = self.server._open_upstream
+        calls = {"n": 0}
+        async def denied(host, scheme, port, *, skip_pool=False):
+            calls["n"] += 1
+            raise ProxyError(403, "test.local 不在加速范围内")
+        self.server._open_upstream = denied
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 403"), data[:80])
+        self.assertEqual(calls["n"], 1)
+        self.server._open_upstream = real_open
+    async def test_reused_connection_is_probed_before_request(self) -> None:
+        config.UPSTREAM_REUSE_PROBE_IDLE = 0.0
+        config.UPSTREAM_REUSE_PROBE_TIMEOUT = 0.02
+        real_probe = self.server._probe_upstream_alive
+        probes = {"n": 0}
+        async def spy(upstream, timeout=None, *, reject_data=False):
+            if reject_data:
+                probes["n"] += 1
+            return await real_probe(upstream, timeout, reject_data=reject_data)
+        self.server._probe_upstream_alive = spy
+        host = f"Host: test.local:{self.up_port}\r\n"
+        reader, writer = await self._send(
+            f"GET http://test.local:{self.up_port}/a HTTP/1.1\r\n{host}"
+            "Connection: keep-alive\r\n\r\n".encode(),
+            keep_open=True,
+        )
+        try:
+            first_reply = await _read_message(reader)
+            self.assertTrue(first_reply.startswith(b"HTTP/1.1 200"))
+            writer.write(
+                f"GET http://test.local:{self.up_port}/b HTTP/1.1\r\n{host}"
+                "Connection: close\r\n\r\n".encode()
+            )
+            await writer.drain()
+            second_reply = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self.assertTrue(second_reply.startswith(b"HTTP/1.1 200"), second_reply[:80])
+        self.assertGreaterEqual(probes["n"], 1)
+    async def test_upstream_connection_rotates_at_request_limit(self) -> None:
+        config.POOL_MAX_REQUESTS = 1
+        host = f"Host: test.local:{self.up_port}\r\n"
+        reader, writer = await self._send(
+            f"GET http://test.local:{self.up_port}/a HTTP/1.1\r\n{host}"
+            "Connection: keep-alive\r\n\r\n".encode(),
+            keep_open=True,
+        )
+        try:
+            first_reply = await _read_message(reader)
+            self.assertTrue(first_reply.startswith(b"HTTP/1.1 200"))
+            writer.write(
+                f"GET http://test.local:{self.up_port}/b HTTP/1.1\r\n{host}"
+                "Connection: close\r\n\r\n".encode()
+            )
+            await writer.drain()
+            second_reply = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self.assertTrue(second_reply.startswith(b"HTTP/1.1 200"), second_reply[:80])
+        self.assertEqual(self.upstream.conns, 2)
+    async def test_clean_idle_close_on_reused_connection_is_free_retry(self) -> None:
+        config.RETRY_ATTEMPTS = 1
+        config.RETRY_POOL_FREE = 0
+        self.upstream.clean_after_first = True
+        host = f"Host: test.local:{self.up_port}\r\n"
+        reader, writer = await self._send(
+            f"POST http://test.local:{self.up_port}/first HTTP/1.1\r\n{host}"
+            "Content-Length: 3\r\nConnection: keep-alive\r\n\r\nabc".encode(),
+            keep_open=True,
+        )
+        try:
+            first_reply = await _read_message(reader)
+            self.assertTrue(first_reply.startswith(b"HTTP/1.1 200"))
+            writer.write(
+                f"POST http://test.local:{self.up_port}/second HTTP/1.1\r\n{host}"
+                "Content-Length: 7\r\nConnection: close\r\n\r\npayload".encode()
+            )
+            await writer.drain()
+            second_reply = await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self.assertTrue(second_reply.startswith(b"HTTP/1.1 200"), second_reply[:80])
+        self.assertTrue(second_reply.endswith(b"got:payload"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_non_idempotent_post_retries_when_enabled(self) -> None:
+        self.upstream.reset_conns = 1
+        host = f"Host: test.local:{self.up_port}\r\n"
+        raw = (
+            f"POST http://test.local:{self.up_port}/submit HTTP/1.1\r\n{host}"
+            "Content-Length: 7\r\nConnection: close\r\n\r\npayload"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:payload"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_non_idempotent_retry_can_be_disabled(self) -> None:
+        config.RETRY_NON_IDEMPOTENT_POOL = False
+        self.upstream.reset_conns = 1
+        host = f"Host: test.local:{self.up_port}\r\n"
+        raw = (
+            f"POST http://test.local:{self.up_port}/submit HTTP/1.1\r\n{host}"
+            "Content-Length: 7\r\nConnection: close\r\n\r\npayload"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 502"), data[:80])
+        self.assertEqual(self.upstream.conns, 1)
+    async def test_retry_budget_limits_retries(self) -> None:
+        config.RETRY_BUDGET = 0.0001
+        self.upstream.reset_conns = 1
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 502"), data[:80])
+        self.assertEqual(self.upstream.conns, 1)
+    async def test_small_response_buffer_retries_mid_body_reset(self) -> None:
+        config.BUFFER_RESPONSE_MAX = 64 * 1024
+        self.upstream.partial_conns = 1
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.retries, 1)
+    async def test_hedged_response_uses_faster_second_line(self) -> None:
+        config.HEDGE_RESPONSE = True
+        config.HEDGE_RESPONSE_DELAY = 0.02
+        self.upstream.delay_first = 0.2
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(self.upstream.conns, 2)
+        self.assertGreaterEqual(self.server.stats.hedges, 1)
+        await asyncio.sleep(0.25)
+    async def test_final_error_reports_retry_count(self) -> None:
+        config.RETRY_ATTEMPTS = 2
+        config.RETRY_POOL_FREE = 1
+        self.upstream.reset_conns = 99
+        raw = (
+            f"GET http://test.local:{self.up_port}/page HTTP/1.1\r\n"
+            f"Host: test.local:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 502"), data[:80])
+        self.assertIn("已自动重试 2 次仍失败".encode("utf-8"), data)
+        self.assertEqual(self.upstream.conns, 3)
 class _EchoKeepAliveUpstream:
     def __init__(self) -> None:
         self.server: asyncio.AbstractServer | None = None

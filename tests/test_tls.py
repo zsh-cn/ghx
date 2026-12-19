@@ -63,7 +63,7 @@ class SniHandshakeTest(unittest.IsolatedAsyncioTestCase):
             patch.start()
         self.domain_set = config.DomainSet()
         self.certs = certs.CertService(self.domain_set)
-        await asyncio.to_thread(self.certs.ensure_ca)
+        await asyncio.get_running_loop().run_in_executor(None, self.certs.ensure_ca)
         self.server = GhxServer(_FakeResolver(), self.certs, self.domain_set)
         ports = await self.server.start(strict=False)
         self.port = ports["https"]

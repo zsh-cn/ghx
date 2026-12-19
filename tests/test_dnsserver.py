@@ -5,7 +5,7 @@ import struct
 import unittest
 import config
 import dnsserver
-from dnsclient import DnsError, _build_query, _skip_name
+from dnsclient import DnsError, _UdpClient, _build_query, _skip_name
 def _answer_addresses(packet: bytes) -> list[str]:
     if len(packet) < 12:
         return []
@@ -81,15 +81,12 @@ class InterceptTest(unittest.IsolatedAsyncioTestCase):
         await self.interceptor.stop()
     async def _udp(self, name: str, qtype: int = 1) -> bytes:
         _tid, query = _build_query(name, qtype)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setblocking(False)
+        client = await _UdpClient.open(socket.AF_INET)
         try:
-            await self.loop.sock_sendto(sock, query, ("127.0.0.1", self.port))
-            data, _addr = await asyncio.wait_for(
-                self.loop.sock_recvfrom(sock, 4096), 3
-            )
+            client.sendto(query, ("127.0.0.1", self.port))
+            data, _addr = await client.recvfrom(3)
         finally:
-            sock.close()
+            client.close()
         return data
     async def test_matched_name_is_intercepted(self) -> None:
         packet = await self._udp("github.com")

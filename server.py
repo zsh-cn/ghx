@@ -3,6 +3,7 @@ import asyncio
 import base64
 import contextlib
 import ipaddress
+import random
 import socket
 import ssl
 import time
@@ -12,7 +13,7 @@ import certs as certmod
 import config
 from certs import CertService
 from resolver import DomainResolver
-from tlsio import Conn, NotTlsError, TlsStream, parse_client_hello
+from tlsio import Conn, NotTlsError, PeerClosedError, TlsStream, parse_client_hello
 CRLF = b"\r\n"
 HEAD_END = CRLF + CRLF
 HOP_HEADERS = frozenset(
@@ -50,9 +51,12 @@ def _header_index(headers: list[tuple[str, str]]) -> dict[str, str]:
             index[key] = value
     return index
 class ProxyError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        self.retryable = retryable
+class BadUpstreamResponse(ConnectionError):
+    pass
 class PortBusy(RuntimeError):
     def __init__(self, port: int) -> None:
         super().__init__(
@@ -67,6 +71,7 @@ class FlowStats:
     retries: int = 0
     failures: int = 0
     pool_hits: int = 0
+    hedges: int = 0
 class UpstreamPool:
     def __init__(self) -> None:
         self._idle: dict[tuple[str, int], list[tuple[float, Conn]]] = {}
@@ -161,13 +166,21 @@ class UpstreamPool:
                 conn.abort()
         self._idle.clear()
 class RelayState:
-    __slots__ = ("started", "body_read", "body_started", "captured", "capture_ok")
+    __slots__ = (
+        "started",
+        "body_read",
+        "body_started",
+        "captured",
+        "capture_ok",
+        "phase",
+    )
     def __init__(self) -> None:
         self.started = False
         self.body_read = 0
         self.body_started = False
         self.captured: bytearray | None = None
         self.capture_ok = False
+        self.phase = "connecting"
 class _HeadersMixin:
     __slots__ = ()
     headers: list[tuple[str, str]]
@@ -918,6 +931,12 @@ class GhxServer:
                     return
                 self.stats.requests += 1
                 key = (request.host, request.scheme, request.port)
+                if upstream is not None and self.pool._expired(upstream):
+                    self._release(upstream, False)
+                    upstream = None
+                    upstream_key = None
+                budget = max(0.0, float(config.RETRY_BUDGET or 0.0))
+                deadline = time.monotonic() + budget if budget > 0 else None
                 keep_alive = request.keep_alive
                 if request.has("expect", "100-continue"):
                     request.headers = [
@@ -932,11 +951,11 @@ class GhxServer:
                 except (ConnectionError, OSError, asyncio.TimeoutError):
                     return
                 replayable = body is not None and request.method in IDEMPOTENT_METHODS
-                attempts = (
-                    max(1, config.RETRY_ATTEMPTS)
-                    if request.method in IDEMPOTENT_METHODS
-                    else 1
+                allow_non_idempotent = (
+                    request.method in IDEMPOTENT_METHODS
+                    or bool(config.RETRY_NON_IDEMPOTENT_POOL)
                 )
+                attempts = max(1, config.RETRY_ATTEMPTS) if allow_non_idempotent else 1
                 pool_key = (request.host, request.port)
                 if (
                     replayable
@@ -950,13 +969,10 @@ class GhxServer:
                 pool_ready = False
                 retries_left = attempts - 1
                 free_left = max(0, int(config.RETRY_POOL_FREE))
-                if (
-                    request.method not in IDEMPOTENT_METHODS
-                    and not config.RETRY_NON_IDEMPOTENT_POOL
-                ):
+                if not allow_non_idempotent:
                     free_left = 0
+                retries_done = 0
                 skip_pool = False
-                from_pool = False
                 captured_body: bytes | None = None
                 while True:
                     if upstream is None or upstream_key != key:
@@ -972,34 +988,111 @@ class GhxServer:
                                 skip_pool=skip_pool,
                             )
                         except ProxyError as exc:
-                            await client.write(_error_response(exc.status, str(exc)))
+                            in_budget = deadline is None or time.monotonic() < deadline
+                            if getattr(exc, "retryable", False) and in_budget:
+                                if free_left > 0:
+                                    free_left -= 1
+                                    retries_done += 1
+                                    skip_pool = True
+                                    self.stats.retries += 1
+                                    self._kick_refresh(request.host)
+                                    self._log(
+                                        f"{request.host} 上游连接失败"
+                                        f"（{type(exc).__name__}），换线重试"
+                                        f"（第 {retries_done} 次）",
+                                        level="Debug",
+                                    )
+                                    await self._retry_pause(retries_done, deadline)
+                                    continue
+                                if retries_left > 0:
+                                    retries_left -= 1
+                                    retries_done += 1
+                                    skip_pool = True
+                                    self.stats.retries += 1
+                                    self._kick_refresh(request.host)
+                                    self._log(
+                                        f"{request.host} 上游连接失败"
+                                        f"（{type(exc).__name__}），换线重试"
+                                        f" {retries_done} 次"
+                                        f"（剩余 {retries_left} 次）",
+                                        level="Debug",
+                                    )
+                                    await self._retry_pause(retries_done, deadline)
+                                    continue
+                            with contextlib.suppress(Exception):
+                                await client.write(
+                                    _error_response(exc.status, str(exc))
+                                )
                             return
                         upstream_key = key
                         pool_ready = False
-                        from_pool = bool(getattr(upstream, "pooled", False))
                         self._conns.add(upstream)
                     state = RelayState()
                     try:
+                        state.phase = "check_reuse"
+                        dead = self._reuse_conn_failure(upstream)
+                        if dead is not None:
+                            raise dead
+                        if self._needs_reuse_probe(upstream):
+                            state.phase = "probe_reuse"
+                            await self._probe_upstream_alive(
+                                upstream,
+                                config.UPSTREAM_REUSE_PROBE_TIMEOUT,
+                                reject_data=True,
+                            )
+                        state.phase = "send_head"
                         payload = request.build(True)
                         self.stats.bytes_up += len(payload)
                         await upstream.write(payload)
                         if body is not None:
-                            state.body_started = True
                             if body:
+                                state.body_started = True
+                                state.phase = "send_body"
                                 self.stats.bytes_up += len(body)
                                 await upstream.write(body)
                         elif captured_body is not None:
                             state.body_started = True
+                            state.phase = "send_body"
                             self.stats.bytes_up += len(captured_body)
                             await upstream.write(captured_body)
                         else:
+                            state.phase = "probe"
                             await self._probe_upstream_alive(upstream)
                             state.body_started = True
+                            state.phase = "send_body"
                             await self._relay_request_body(client, upstream, request, state)
-                        response, body_ok = await self._relay_response(
-                            client, upstream, request, state
+                        state.phase = "await_response"
+                        remaining = self._remaining(deadline)
+                        head_timeout = self._head_timeout(request, remaining)
+                        hedge_ok = (
+                            bool(config.HEDGE_RESPONSE)
+                            and request.method in SAFE_METHODS
+                            and not request.upgrade
+                            and body is not None
+                            and captured_body is None
                         )
+                        if hedge_ok:
+                            upstream, state, response, head, prefix = (
+                                await self._hedge_response_head(
+                                    upstream,
+                                    request,
+                                    state,
+                                    payload,
+                                    body if body is not None else b"",
+                                    head_timeout,
+                                )
+                            )
+                            upstream_key = key
+                            pool_ready = False
+                            response, body_ok = await self._deliver_response(
+                                client, upstream, request, state, response, head, prefix
+                            )
+                        else:
+                            response, body_ok = await self._relay_response(
+                                client, upstream, request, state, head_timeout
+                            )
                         upstream.uses += 1
+                        upstream.last_used = time.monotonic()
                         pool_ready = bool(
                             body_ok
                             and response is not None
@@ -1010,11 +1103,14 @@ class GhxServer:
                         break
                     except (ConnectionError, OSError, asyncio.TimeoutError, ssl.SSLError) as exc:
                         peer = upstream.peer_ip
+                        pooled_conn = bool(getattr(upstream, "pooled", False))
+                        reused = pooled_conn or int(getattr(upstream, "uses", 0) or 0) > 0
                         self._release(upstream, False)
                         upstream = None
                         upstream_key = None
                         pool_ready = False
-                        if not state.started:
+                        clean_close = isinstance(exc, PeerClosedError)
+                        if not state.started and not (clean_close and reused):
                             self._note_failure(request.host, peer, str(exc))
                         if captured_body is None and state.capture_ok:
                             captured_body = bytes(state.captured or b"")
@@ -1023,38 +1119,73 @@ class GhxServer:
                             or captured_body is not None
                             or state.body_read == 0
                         )
-                        if from_pool:
+                        replay_ok = (
+                            request.method in IDEMPOTENT_METHODS
+                            or (
+                                bool(config.RETRY_NON_IDEMPOTENT_POOL)
+                                and (body is not None or state.body_read == 0)
+                            )
+                        )
+                        in_budget = deadline is None or time.monotonic() < deadline
+                        if pooled_conn:
                             self.pool.drop_key(pool_key)
                         if (
                             not state.started
-                            and free_left > 0
-                            and (from_pool or not state.body_started)
                             and can_replay
+                            and replay_ok
+                            and clean_close
+                            and reused
+                            and in_budget
+                        ):
+                            retries_done += 1
+                            skip_pool = True
+                            self.stats.retries += 1
+                            self._log(
+                                f"{request.host} 上游空闲连接已关闭，换新连接重试"
+                                f"（第 {retries_done} 次）",
+                                level="Debug",
+                            )
+                            continue
+                        if (
+                            not state.started
+                            and free_left > 0
+                            and (reused or not state.body_started)
+                            and can_replay
+                            and replay_ok
+                            and in_budget
                         ):
                             free_left -= 1
+                            retries_done += 1
                             skip_pool = True
                             self.stats.retries += 1
                             self._kick_refresh(request.host)
                             self._log(
                                 f"{request.host} 上游连接失效"
-                                f"（{type(exc).__name__}），弃用该连接并换线重试",
+                                f"（{type(exc).__name__}，{state.phase}），"
+                                f"弃用该连接并换线重试（第 {retries_done} 次）",
                                 level="Debug",
                             )
+                            await self._retry_pause(retries_done, deadline)
                             continue
                         if (
                             retries_left > 0
                             and not state.started
                             and can_replay
+                            and replay_ok
+                            and in_budget
                         ):
                             retries_left -= 1
+                            retries_done += 1
                             skip_pool = True
                             self.stats.retries += 1
                             self._kick_refresh(request.host)
                             self._log(
                                 f"{request.host} 上游中断，换线重试 "
-                                f"{attempts - retries_left}/{attempts}",
+                                f"{retries_done} 次（剩余 {retries_left} 次）"
+                                f"（{type(exc).__name__}，{state.phase}）",
                                 level="Debug",
                             )
+                            await self._retry_pause(retries_done, deadline)
                             continue
                         if not state.started:
                             self.stats.failures += 1
@@ -1063,17 +1194,27 @@ class GhxServer:
                                 if isinstance(exc, asyncio.TimeoutError)
                                 else 502
                             )
-                            message = (
-                                "上游迟迟没有响应"
-                                if status == 504
-                                else f"上游连接中断（{type(exc).__name__}）"
-                            )
+                            if status == 504:
+                                message = "上游迟迟没有响应"
+                            elif isinstance(exc, PeerClosedError):
+                                message = "上游连接已关闭"
+                            elif isinstance(exc, BadUpstreamResponse):
+                                message = "上游响应异常"
+                            else:
+                                message = f"上游连接中断（{type(exc).__name__}）"
+                            if retries_done > 0:
+                                message = (
+                                    f"{message}（已自动重试 {retries_done} 次仍失败）"
+                                )
                             with contextlib.suppress(Exception):
                                 await client.write(
                                     _error_response(status, f"{request.host} {message}")
                                 )
                         self._log(
-                            f"{request.host} 转发中断：{type(exc).__name__} {exc}",
+                            f"{request.host} 转发中断（{state.phase}）："
+                            f"{type(exc).__name__} {exc}；"
+                            f"已重试 {retries_done} 次，"
+                            f"剩余重试 {free_left + retries_left} 次",
                             level="Debug",
                         )
                         return
@@ -1085,7 +1226,9 @@ class GhxServer:
                     upstream = None
                     upstream_key = None
                     return
-                if upstream is not None and not response_keep_alive(response):
+                if upstream is not None and (
+                    not response_keep_alive(response) or self.pool._expired(upstream)
+                ):
                     self._release(upstream, False)
                     upstream = None
                     upstream_key = None
@@ -1193,7 +1336,11 @@ class GhxServer:
             if round_index == 0 and not cfg.ip:
                 await self._force_resolve(dial_host, port)
         self._log(f"{host} 没有可用线路（{detail}）", level="Warn")
-        raise ProxyError(502, f"无法连接 {host}（{detail}）")
+        low = detail.lower()
+        retryable = not any(
+            word in low for word in ("证书", "certificate", "认证失败", "域名无效", "不支持")
+        )
+        raise ProxyError(502, f"无法连接 {host}（{detail}）", retryable=retryable)
     async def _open_via_proxy(
         self,
         host: str,
@@ -1256,7 +1403,9 @@ class GhxServer:
                 with contextlib.suppress(Exception):
                     writer.close()
             raise ProxyError(
-                502, f"经二级代理连接 {host}:{port} 失败（{type(exc).__name__}）"
+                502,
+                f"经二级代理连接 {host}:{port} 失败（{type(exc).__name__}）",
+                retryable=not isinstance(exc, ssl.SSLCertVerificationError),
             ) from exc
         except BaseException:
             if writer is not None:
@@ -1484,45 +1633,147 @@ class GhxServer:
             await self._relay_exact(client, upstream, length, upload=True, state=state)
         if state is not None and state.captured is not None:
             state.capture_ok = True
-    async def _probe_upstream_alive(self, upstream: Conn) -> None:
+    def _reuse_conn_failure(self, upstream: Conn) -> BaseException | None:
+        if not (
+            int(getattr(upstream, "uses", 0) or 0) > 0
+            or bool(getattr(upstream, "pooled", False))
+        ):
+            return None
+        reader = getattr(upstream, "reader", None)
+        if reader is not None:
+            get_exc = getattr(reader, "exception", None)
+            exc = get_exc() if get_exc is not None else None
+            if exc is not None:
+                if isinstance(exc, OSError):
+                    return ConnectionResetError(f"上游连接已重置：{exc}")
+                return ConnectionError(str(exc))
+            if reader.at_eof():
+                return PeerClosedError("上游连接已关闭")
+        writer = getattr(upstream, "writer", None)
+        if writer is not None and writer.is_closing():
+            return PeerClosedError("上游连接已关闭")
+        return None
+    def _needs_reuse_probe(self, upstream: Conn) -> bool:
+        if not (
+            bool(getattr(upstream, "pooled", False))
+            or int(getattr(upstream, "uses", 0) or 0) > 0
+        ):
+            return False
+        threshold = max(0.0, float(config.UPSTREAM_REUSE_PROBE_IDLE or 0.0))
+        stamp = max(
+            float(getattr(upstream, "last_used", 0.0) or 0.0),
+            float(getattr(upstream, "created", 0.0) or 0.0),
+        )
+        return time.monotonic() - stamp >= threshold
+    async def _probe_upstream_alive(
+        self, upstream: Conn, timeout: float | None = None, *, reject_data: bool = False
+    ) -> None:
+        wait = config.UPSTREAM_PROBE_TIMEOUT if timeout is None else timeout
         try:
-            chunk = await upstream.read_some(4096, config.UPSTREAM_PROBE_TIMEOUT)
+            chunk = await upstream.read_some(4096, wait)
         except asyncio.TimeoutError:
             return
         if chunk:
+            if reject_data:
+                raise ConnectionError("上游连接有残留数据")
             upstream.feed(chunk)
             return
-        raise ConnectionError("上游连接已失效")
-    async def _relay_response(
-        self, client: Conn, upstream: Conn, request: Request, state: RelayState
-    ) -> tuple[Response | None, bool]:
-        head_timeout = (
+        raise PeerClosedError("上游连接已失效")
+    def _head_timeout(self, request: Request, budget_left: float | None = None) -> float:
+        base = (
             config.RESPONSE_HEAD_TIMEOUT
             if request.method in SAFE_METHODS
             else config.CLIENT_IDLE_TIMEOUT
         )
+        if budget_left is None:
+            return base
+        return max(0.05, min(float(base), float(budget_left)))
+    @staticmethod
+    def _remaining(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+    @staticmethod
+    async def _retry_pause(retries_done: int, deadline: float | None) -> None:
+        delay = min(0.5, 0.05 * (2 ** min(3, max(0, retries_done - 1))))
+        delay += random.uniform(0.0, 0.05)
+        if deadline is not None:
+            delay = min(delay, max(0.0, deadline - time.monotonic()))
+        if delay > 0:
+            await asyncio.sleep(delay)
+    async def _read_response_head(
+        self, upstream: Conn, request: Request, head_timeout: float
+    ) -> tuple[Response, bytes, bytes]:
+        interim: list[bytes] = []
         while True:
             head = await upstream.read_until(HEAD_END, config.MAX_HEADER, head_timeout)
             if not head.endswith(HEAD_END):
-                raise ConnectionError("上游关闭")
-            response = Response.parse(head)
+                raise PeerClosedError("上游关闭")
+            try:
+                response = Response.parse(head)
+            except ProxyError as exc:
+                raise BadUpstreamResponse(str(exc)) from exc
             if 100 <= response.status < 200 and response.status != 101:
-                state.started = True
-                await client.write(head)
+                interim.append(head)
                 continue
-            break
+            return response, head, b"".join(interim)
+    async def _read_exact_response_body(self, upstream: Conn, size: int) -> bytes:
+        chunks: list[bytes] = []
+        left = size
+        while left > 0:
+            chunk = await upstream.read_some(
+                min(left, config.BUF_SIZE), config.CLIENT_IDLE_TIMEOUT
+            )
+            if not chunk:
+                raise PeerClosedError("对端提前关闭")
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+    async def _deliver_response(
+        self,
+        client: Conn,
+        upstream: Conn,
+        request: Request,
+        state: RelayState,
+        response: Response,
+        head: bytes,
+        prefix: bytes,
+    ) -> tuple[Response, bool]:
         keep_alive = request.keep_alive and response_keep_alive(response)
-        state.started = True
         if response.status == 101:
-            self.stats.bytes_down += len(head)
-            await client.write(head)
+            out = prefix + head
+            state.started = True
+            state.phase = "stream_response"
+            self.stats.bytes_down += len(out)
+            await client.write(out)
             return response, False
-        head_out = response.build(keep_alive)
-        self.stats.bytes_down += len(head_out)
-        await client.write(head_out)
+        head_out = prefix + response.build(keep_alive)
         if request.method == "HEAD" or response.status in (204, 304):
+            state.started = True
+            state.phase = "stream_response"
+            self.stats.bytes_down += len(head_out)
+            await client.write(head_out)
             return response, keep_alive
         framing = response.body_framing
+        limit = max(0, int(config.BUFFER_RESPONSE_MAX or 0))
+        if (
+            limit > 0
+            and request.method in IDEMPOTENT_METHODS
+            and framing == "length"
+            and 0 <= response.length <= limit
+        ):
+            state.phase = "buffer_response"
+            body = await self._read_exact_response_body(upstream, response.length)
+            state.started = True
+            state.phase = "stream_response"
+            out = head_out + body
+            self.stats.bytes_down += len(out)
+            await client.write(out)
+            return response, keep_alive
+        state.started = True
+        state.phase = "stream_response"
+        self.stats.bytes_down += len(head_out)
+        await client.write(head_out)
         if framing == "chunked":
             await self._relay_chunked(upstream, client, upload=False)
             return response, keep_alive
@@ -1531,6 +1782,139 @@ class GhxServer:
             return response, keep_alive
         await self._relay_eof(upstream, client)
         return response, False
+    async def _relay_response(
+        self,
+        client: Conn,
+        upstream: Conn,
+        request: Request,
+        state: RelayState,
+        head_timeout: float | None = None,
+    ) -> tuple[Response | None, bool]:
+        timeout = self._head_timeout(request) if head_timeout is None else head_timeout
+        response, head, prefix = await self._read_response_head(
+            upstream, request, timeout
+        )
+        return await self._deliver_response(
+            client, upstream, request, state, response, head, prefix
+        )
+    async def _hedge_response_head(
+        self,
+        primary: Conn,
+        request: Request,
+        state: RelayState,
+        payload: bytes,
+        body: bytes,
+        head_timeout: float,
+    ) -> tuple[Conn, RelayState, Response, bytes, bytes]:
+        task1 = asyncio.create_task(
+            self._read_response_head(primary, request, head_timeout)
+        )
+        delay = max(0.0, float(config.HEDGE_RESPONSE_DELAY or 0.0))
+        try:
+            done, _pending = await asyncio.wait({task1}, timeout=delay)
+        except BaseException:
+            if not task1.done():
+                task1.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(task1, return_exceptions=True)
+            raise
+        if done:
+            response, head, prefix = task1.result()
+            return primary, state, response, head, prefix
+        secondary: Conn | None = None
+        state2: RelayState | None = None
+        task2: asyncio.Task | None = None
+        try:
+            try:
+                secondary = await self._open_upstream(
+                    request.host, request.scheme, request.port, skip_pool=True
+                )
+            except ProxyError:
+                secondary = None
+            if secondary is not None:
+                self._conns.add(secondary)
+                if task1.done():
+                    self._release(secondary, False)
+                    secondary = None
+                    response, head, prefix = task1.result()
+                    return primary, state, response, head, prefix
+                try:
+                    state2 = RelayState()
+                    state2.phase = "send_head"
+                    await secondary.write(payload)
+                    if body:
+                        state2.body_started = True
+                        state2.phase = "send_body"
+                        await secondary.write(body)
+                    self.stats.bytes_up += len(payload) + len(body)
+                    self.stats.hedges += 1
+                    self._log(
+                        f"{request.host} 响应较慢，已并发第二线路", level="Debug"
+                    )
+                    task2 = asyncio.create_task(
+                        self._read_response_head(secondary, request, head_timeout)
+                    )
+                except (ConnectionError, OSError, asyncio.TimeoutError, ssl.SSLError) as exc:
+                    self._log(
+                        f"{request.host} 备用线路发送失败：{type(exc).__name__}",
+                        level="Debug",
+                    )
+                    self._release(secondary, False)
+                    secondary = None
+                    state2 = None
+                    response, head, prefix = await task1
+                    return primary, state, response, head, prefix
+            if task2 is None:
+                response, head, prefix = await task1
+                return primary, state, response, head, prefix
+            pending: set[asyncio.Task] = {task1, task2}
+            last_exc: BaseException | None = None
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                winner: asyncio.Task | None = None
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is None:
+                        winner = task
+                        break
+                    last_exc = exc
+                if winner is None:
+                    continue
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if winner is task1:
+                    if secondary is not None:
+                        self._release(secondary, False)
+                        secondary = None
+                    response, head, prefix = task1.result()
+                    return primary, state, response, head, prefix
+                self._release(primary, False)
+                response, head, prefix = task2.result()
+                assert secondary is not None and state2 is not None
+                return secondary, state2, response, head, prefix
+            if last_exc is not None:
+                raise last_exc
+            raise ConnectionError("上游没有响应")
+        except BaseException:
+            if task2 is not None and not task2.done():
+                task2.cancel()
+            if task2 is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(task2, return_exceptions=True)
+            if secondary is not None:
+                self._release(secondary, False)
+                secondary = None
+            if not task1.done():
+                task1.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(task1, return_exceptions=True)
+            raise
     async def _relay_exact(
         self, src: Conn, dst: Conn, size: int, *, upload: bool, state: RelayState | None = None
     ) -> None:

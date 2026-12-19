@@ -352,6 +352,40 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
         await reader.readexactly(2)
 def _server_family(server: str) -> int:
     return socket.AF_INET6 if ":" in server else socket.AF_INET
+class _UdpProtocol(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue = asyncio.Queue()
+    def datagram_received(self, data: bytes, addr) -> None:
+        self.queue.put_nowait((data, addr))
+    def error_received(self, exc: Exception) -> None:
+        self.queue.put_nowait(exc)
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.queue.put_nowait(None)
+class _UdpClient:
+    def __init__(self, transport, protocol: _UdpProtocol) -> None:
+        self.transport = transport
+        self.protocol = protocol
+    @classmethod
+    async def open(cls, family: int) -> "_UdpClient":
+        loop = asyncio.get_running_loop()
+        protocol = _UdpProtocol()
+        local = ("::", 0) if family == socket.AF_INET6 else ("0.0.0.0", 0)
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: protocol, local_addr=local
+        )
+        return cls(transport, protocol)
+    def sendto(self, data: bytes, addr) -> None:
+        self.transport.sendto(data, addr)
+    async def recvfrom(self, timeout: float):
+        item = await asyncio.wait_for(self.protocol.queue.get(), timeout)
+        if item is None:
+            raise ConnectionError("UDP 连接已关闭")
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.transport.close()
 def _same_address(left: str, right: str) -> bool:
     try:
         return ipaddress.ip_address(left) == ipaddress.ip_address(right)
@@ -362,23 +396,20 @@ async def _udp_query(
 ) -> tuple[list[str], float]:
     tid, query = _build_query(domain, qtype)
     loop = asyncio.get_running_loop()
-    sock = socket.socket(_server_family(server), socket.SOCK_DGRAM)
-    sock.setblocking(False)
+    client = await _UdpClient.open(_server_family(server))
     try:
         deadline = loop.time() + timeout
         for attempt in range(2):
             if loop.time() >= deadline:
                 break
-            await loop.sock_sendto(sock, query, (server, 53))
+            client.sendto(query, (server, 53))
             attempt_deadline = min(deadline, loop.time() + max(0.05, timeout * 0.5))
             while True:
                 left = attempt_deadline - loop.time()
                 if left <= 0:
                     break
                 try:
-                    data, addr = await asyncio.wait_for(
-                        loop.sock_recvfrom(sock, 4096), left
-                    )
+                    data, addr = await client.recvfrom(left)
                 except asyncio.TimeoutError:
                     break
                 if addr and not _same_address(str(addr[0]), server):
@@ -393,7 +424,7 @@ async def _udp_query(
                 return addresses, ttl
         raise asyncio.TimeoutError(f"{server} 无响应")
     finally:
-        sock.close()
+        client.close()
 async def _tcp_query(
     server: str, domain: str, timeout: float, qtype: int = _QUERY_TYPE_A
 ) -> tuple[list[str], float]:
