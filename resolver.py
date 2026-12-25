@@ -372,14 +372,24 @@ class DomainResolver:
         limit = max(0, int(config.TLS_PROBE_LIMIT))
         targets: list[str] = []
         now = time.monotonic()
-        for ip in conn_ok:
-            health = self._health.get((host, ip))
-            if health is not None and health.cooldown > now:
-                continue
-            targets.append(ip)
+        eligible = [
+            ip
+            for ip in conn_ok
+            if not (
+                (health := self._health.get((host, ip))) is not None
+                and health.cooldown > now
+            )
+        ]
+        v4 = next((ip for ip in eligible if ":" not in ip), None)
+        v6 = next((ip for ip in eligible if ":" in ip), None)
+        if limit >= 2 and v4 is not None and v6 is not None:
+            targets.extend((v4, v6))
+        for ip in eligible:
+            if ip not in targets:
+                targets.append(ip)
             if len(targets) >= limit:
                 break
-        return targets
+        return targets[:limit]
     async def _probe_tls(self, host: str, ip: str, port: int) -> float | None:
         ctx = self._tls_ctx
         if ctx is None:
@@ -397,10 +407,12 @@ class DomainResolver:
             attempts.append(host)
         for index, server_name in enumerate(attempts):
             writer = None
+            connected = False
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(ip, port), config.SPEED_CONNECT_TIMEOUT
                 )
+                connected = True
                 stream = TlsStream(
                     reader,
                     writer,
@@ -408,18 +420,18 @@ class DomainResolver:
                     server_side=False,
                     server_hostname=server_name,
                 )
-                await stream.handshake(min(config.TLS_HANDSHAKE_TIMEOUT, 3.0))
+                hs_timeout = min(config.TLS_HANDSHAKE_TIMEOUT, 3.0)
+                if server_name is None and index + 1 < len(attempts):
+                    hs_timeout = min(hs_timeout, 2.5)
+                await stream.handshake(hs_timeout)
                 names = certmod.cert_names(stream.peer_cert())
                 if not names:
                     raise ValueError("没有提供证书")
                 if not certmod.verify_peer(names, host, cfg.tls_ignore_name_mismatch):
                     raise ValueError("证书与域名不符")
-            except (ssl.SSLError, ValueError):
-                if index + 1 < len(attempts):
+            except (ssl.SSLError, ValueError, asyncio.TimeoutError, OSError):
+                if connected and index + 1 < len(attempts):
                     continue
-                self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
-                return None
-            except (asyncio.TimeoutError, OSError):
                 self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
                 return None
             finally:

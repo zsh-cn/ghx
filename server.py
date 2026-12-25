@@ -1308,10 +1308,15 @@ class GhxServer:
         dial_host = cfg.destination or host
         detail = "没有可用地址"
         budget = max(8.0, min(30.0, float(config.CONNECT_TIMEOUT) * 2.5))
-        deadline = asyncio.get_running_loop().time() + budget
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget
+        min_round = min(8.0, max(4.0, float(config.CONNECT_TIMEOUT)))
+        fresh_ips: list[str] | None = None
         for round_index in range(2):
             if cfg.ip:
                 ips = [cfg.ip]
+            elif fresh_ips is not None:
+                ips, fresh_ips = fresh_ips, None
             else:
                 ips = [ip async for ip in self.resolver.resolve(dial_host, port)]
                 if not ips:
@@ -1319,14 +1324,18 @@ class GhxServer:
             if not ips:
                 detail = "没有可用地址"
                 break
-            left = deadline - asyncio.get_running_loop().time()
-            if left <= 0.5:
+            left = deadline - loop.time()
+            if round_index == 0:
+                round_left = min(left, max(min_round, budget * 0.5))
+            else:
+                round_left = max(min_round, left)
+            if round_left <= 0.5:
                 detail = "连接超时"
                 break
             tries = list(dict.fromkeys(ips))[:MAX_CONNECT_TRIES]
             try:
                 conn, errors = await asyncio.wait_for(
-                    self._race(host, tries, port, tls, cfg), left
+                    self._race(host, tries, port, tls, cfg), round_left
                 )
             except asyncio.TimeoutError:
                 conn, errors = None, ["连接超时"]
@@ -1334,7 +1343,7 @@ class GhxServer:
                 return conn
             detail = errors[-1] if errors else "没有可用地址"
             if round_index == 0 and not cfg.ip:
-                await self._force_resolve(dial_host, port)
+                fresh_ips = await self._force_resolve(dial_host, port)
         self._log(f"{host} 没有可用线路（{detail}）", level="Warn")
         low = detail.lower()
         retryable = not any(
@@ -1475,7 +1484,12 @@ class GhxServer:
                                 with contextlib.suppress(Exception):
                                     await extra.close()
                         return conn, errors
-                    errors.append(f"{ip}: {exc}".strip(": "))
+                    reason = (
+                        "连接超时"
+                        if isinstance(exc, asyncio.TimeoutError)
+                        else (str(exc) or type(exc).__name__)
+                    )
+                    errors.append(reason)
                     self.stats.failures += 1
                     penalty = (
                         config.FAILURE_COOLDOWN_MAX
@@ -1518,6 +1532,7 @@ class GhxServer:
         for index, server_name in enumerate(attempts):
             started = loop.time()
             writer = None
+            handshaking = False
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(ip, port), config.CONNECT_TIMEOUT
@@ -1529,6 +1544,7 @@ class GhxServer:
                 if not tls:
                     self._note_success(host, ip, (loop.time() - started) * 1000)
                     return conn
+                handshaking = True
                 stream = TlsStream(
                     reader,
                     writer,
@@ -1536,28 +1552,32 @@ class GhxServer:
                     server_side=False,
                     server_hostname=server_name,
                 )
-                await stream.handshake(config.TLS_HANDSHAKE_TIMEOUT)
+                hs_timeout = config.TLS_HANDSHAKE_TIMEOUT
+                if server_name is None and index + 1 < len(attempts):
+                    hs_timeout = min(hs_timeout, 4.0)
+                await stream.handshake(hs_timeout)
                 self._verify_peer(stream, host, cfg)
                 conn.tls = stream
                 self._note_success(host, ip, (loop.time() - started) * 1000)
                 return conn
-            except (ssl.SSLError, ProxyError) as exc:
+            except BaseException as exc:
                 if writer is not None:
                     with contextlib.suppress(Exception):
                         writer.close()
                 last_exc = exc
-                retryable = isinstance(exc, ssl.SSLError) or self._cert_failure(exc)
-                if index + 1 < len(attempts) and retryable:
+                if (
+                    index + 1 < len(attempts)
+                    and handshaking
+                    and isinstance(
+                        exc,
+                        (ssl.SSLError, ProxyError, asyncio.TimeoutError, OSError),
+                    )
+                ):
                     self._log(
                         f"{host} 的 {ip} 未带服务名时握手失败，按域名重试一次",
                         level="Debug",
                     )
                     continue
-                raise
-            except BaseException:
-                if writer is not None:
-                    with contextlib.suppress(Exception):
-                        writer.close()
                 raise
         raise last_exc or ConnectionError("TLS 连接失败")
     @staticmethod

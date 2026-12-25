@@ -1035,3 +1035,113 @@ class ProxyPortPickTest(unittest.TestCase):
                 self.assertNotEqual(port, taken)
         finally:
             config.PROXY_PORT, config.PROXY_PORT_BASE = old
+
+
+class _DummyWriter:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def get_extra_info(self, _name):
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _DialFallbackTest(unittest.IsolatedAsyncioTestCase):
+    def _server(self, host: str) -> GhxServer:
+        from unittest import mock
+        certs = mock.Mock()
+        certs.client_context.return_value = object()
+        domain_set = config.DomainSet(
+            {host: config.DomainConfig(tls_sni=False, tls_ignore_name_mismatch=True)}
+        )
+        return GhxServer(_FakeResolver("127.0.0.1"), certs, domain_set)
+
+    async def test_dial_retries_domain_sni_after_no_sni_handshake_timeout(self) -> None:
+        host = "release-assets.githubusercontent.com"
+        proxy = self._server(host)
+        writers: list[_DummyWriter] = []
+        seen_sni: list[str | None] = []
+
+        async def fake_open(*_args, **_kwargs):
+            writer = _DummyWriter()
+            writers.append(writer)
+            return object(), writer
+
+        class FakeTls:
+            def __init__(self, *_args, server_hostname=None, **_kwargs) -> None:
+                self.sni = server_hostname
+                self.peer_cert = lambda: object()
+
+            async def handshake(self, _timeout) -> None:
+                seen_sni.append(self.sni)
+                if self.sni is None:
+                    raise asyncio.TimeoutError()
+
+        from unittest import mock
+        with (
+            mock.patch("asyncio.open_connection", new=fake_open),
+            mock.patch.object(server, "TlsStream", FakeTls),
+            mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)),
+        ):
+            conn = await proxy._dial(host, "185.199.108.133", 443, True, proxy.domain_set.config_or_default(host))
+
+        self.assertIsNotNone(conn)
+        self.assertEqual(seen_sni, [None, host])
+        self.assertTrue(writers[0].closed)
+        self.assertFalse(writers[1].closed)
+
+    async def test_dial_does_not_retry_sni_when_tcp_connect_fails(self) -> None:
+        host = "release-assets.githubusercontent.com"
+        proxy = self._server(host)
+        calls = 0
+
+        async def fake_open(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise OSError("tcp connect failed")
+
+        from unittest import mock
+        with mock.patch("asyncio.open_connection", new=fake_open):
+            with self.assertRaises(OSError):
+                await proxy._dial(host, "185.199.108.133", 443, True, proxy.domain_set.config_or_default(host))
+        self.assertEqual(calls, 1)
+
+    async def test_open_stream_dials_fresh_candidates_after_first_round_budget_ran_out(self) -> None:
+        host = "release-assets.githubusercontent.com"
+        ipv6 = "2606:50c0:8001::154"
+        cfg = config.DomainConfig(tls_sni=False)
+        proxy = GhxServer(None, None, config.DomainSet({host: cfg}))
+
+        class Resolver:
+            async def resolve(self, _host, _port=443):
+                yield "185.199.108.133"
+
+            async def refresh(self, _host, _port=443, force=False):
+                return [ipv6]
+
+            def note_failure(self, *_args, **_kwargs):
+                pass
+
+        proxy.resolver = Resolver()
+        calls: list[list[str]] = []
+        sentinel = object()
+
+        async def fake_race(_host, tries, _port, _tls, _cfg):
+            calls.append(list(tries))
+            if len(calls) == 1:
+                await asyncio.sleep(30)
+            return sentinel, []
+
+        old_timeout = config.CONNECT_TIMEOUT
+        config.CONNECT_TIMEOUT = 2.0
+        from unittest import mock
+        try:
+            with mock.patch.object(proxy, "_race", new=fake_race):
+                got = await proxy._open_stream(host, 443, tls=True)
+        finally:
+            config.CONNECT_TIMEOUT = old_timeout
+
+        self.assertIs(got, sentinel)
+        self.assertEqual(calls, [["185.199.108.133"], [ipv6]])

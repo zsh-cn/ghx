@@ -129,3 +129,67 @@ class PortMapTest(unittest.TestCase):
         self.assertEqual(resolver.port_for("someone.github.io", 443), 8443)
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseAssetsCandidateTest(unittest.IsolatedAsyncioTestCase):
+    def test_builtin_hints_provide_ipv6_when_dns_only_returns_ipv4(self) -> None:
+        host = "release-assets.githubusercontent.com"
+        resolver = DomainResolver(domain_set=config.DomainSet({host: config.DomainConfig()}))
+        ordered = resolver._candidate_order(host, ["185.199.108.133", "185.199.109.133"])
+        v6 = [ip for ip in ordered if ":" in ip]
+        self.assertIn("2606:50c0:8001::154", v6)
+        self.assertIn("2606:50c0:8002::154", v6)
+
+    async def test_probe_tls_falls_back_to_sni_host_on_handshake_timeout(self) -> None:
+        import asyncio
+        import ssl
+        from unittest import mock
+        import resolver as resolver_mod
+
+        host = "release-assets.githubusercontent.com"
+        resolver = DomainResolver(
+            domain_set=config.DomainSet(
+                {host: config.DomainConfig(tls_sni=False, tls_ignore_name_mismatch=True)}
+            ),
+            tls_context=ssl.create_default_context(),
+        )
+        seen: list[str | None] = []
+        closed = []
+
+        class Writer:
+            def close(self):
+                closed.append(True)
+
+        class FakeTls:
+            def __init__(self, *_args, server_hostname=None, **_kwargs):
+                self.sni = server_hostname
+                self.peer_cert = lambda: {"subjectAltName": (("DNS", "*.githubusercontent.com"),)}
+
+            async def handshake(self, _timeout):
+                seen.append(self.sni)
+                if self.sni is None:
+                    raise asyncio.TimeoutError()
+
+        async def fake_open(*_args, **_kwargs):
+            return object(), Writer()
+
+        with (
+            mock.patch.object(resolver_mod.asyncio, "open_connection", new=fake_open),
+            mock.patch.object(resolver_mod, "TlsStream", FakeTls),
+        ):
+            elapsed = await resolver._probe_tls(host, "185.199.108.133", 443)
+
+        self.assertIsNotNone(elapsed)
+        self.assertEqual(seen, [None, host])
+        self.assertEqual(len(closed), 2)
+
+    def test_probe_targets_include_both_ip_families(self) -> None:
+        import ssl
+        resolver = DomainResolver(tls_context=ssl.create_default_context())
+        targets = resolver._probe_targets(
+            "unit.test",
+            ["1.1.1.1", "2.2.2.2", "2606:50c0:8001::154"],
+            {"1.1.1.1": 10.0, "2.2.2.2": 20.0, "2606:50c0:8001::154": 300.0},
+            443,
+        )
+        self.assertEqual(targets[:2], ["1.1.1.1", "2606:50c0:8001::154"])

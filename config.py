@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -345,12 +345,20 @@ BUILTIN_HINTS: dict[str, tuple[str, ...]] = {
         "185.199.109.133",
         "185.199.110.133",
         "185.199.111.133",
+        "2606:50c0:8000::154",
+        "2606:50c0:8001::154",
+        "2606:50c0:8002::154",
+        "2606:50c0:8003::154",
     ),
     "objects.githubusercontent.com": (
         "185.199.108.133",
         "185.199.109.133",
         "185.199.110.133",
         "185.199.111.133",
+        "2606:50c0:8000::154",
+        "2606:50c0:8001::154",
+        "2606:50c0:8002::154",
+        "2606:50c0:8003::154",
     ),
     "raw.githubusercontent.com": (
         "185.199.108.133",
