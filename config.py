@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -67,12 +67,14 @@ BANDWIDTH_SAMPLE_REPOS: tuple[str, ...] = (
     "cli/cli",
     "git-for-windows/git",
 )
-BANDWIDTH_PROBE_LIMIT = 6
-BANDWIDTH_PROBE_CONCURRENCY = 6
+BANDWIDTH_PROBE_LIMIT = 8
+BANDWIDTH_PROBE_CONCURRENCY = 8
 BANDWIDTH_PROBE_WINDOW = 1.5
 BANDWIDTH_PROBE_TIMEOUT = 3.5
 BANDWIDTH_PROBE_MAX_BYTES = 1048576
-BANDWIDTH_REF_BYTES = 20 * 1024 * 1024
+BANDWIDTH_REF_BYTES = 100 * 1024 * 1024
+BANDWIDTH_LATENCY_WEIGHT = 0.2
+BANDWIDTH_HYSTERESIS = 1.15
 BANDWIDTH_CACHE_TTL = 180.0
 BANDWIDTH_SAMPLE_TTL = 300.0
 RESPONSE_HEAD_TIMEOUT = 30.0

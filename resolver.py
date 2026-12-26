@@ -370,7 +370,10 @@ class DomainResolver:
                             / (mbps * 1000000.0)
                             * 1000.0
                         )
-                        return (0, value + ref_ms + penalty)
+                        latency_weight = max(
+                            0.0, float(config.BANDWIDTH_LATENCY_WEIGHT)
+                        )
+                        return (0, value * latency_weight + ref_ms + penalty)
                     if value is not None:
                         return (1, value + penalty)
                     return (2, float("inf"))
@@ -380,12 +383,17 @@ class DomainResolver:
             index = {ip: position for position, ip in enumerate(ordered)}
             ordered = sorted(ordered, key=lambda ip: (weight(ip), index[ip]))
             previous = self._best.get(host)
+            hysteresis = (
+                float(config.BANDWIDTH_HYSTERESIS)
+                if bandwidth_active
+                else HYSTERESIS
+            )
             if (
                 previous in ordered
                 and ordered[0] != previous
                 and weight(previous)[0] == 0
                 and weight(ordered[0])[0] == 0
-                and weight(previous)[1] <= weight(ordered[0])[1] * HYSTERESIS
+                and weight(previous)[1] <= weight(ordered[0])[1] * hysteresis
                 and ordered.index(previous) <= 2
             ):
                 ordered.remove(previous)
