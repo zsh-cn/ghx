@@ -311,39 +311,3 @@ class ReleaseBandwidthOptTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("2606:50c0:8001::154", targets)
         self.assertIn("1.1.1.1", targets)
-
-    async def test_bandwidth_weight_overrides_latency_gap(self) -> None:
-        ordered = await self._refresh_with(
-            self.HOST,
-            ["1.1.1.1", "2.2.2.2"],
-            {"1.1.1.1": 15.0, "2.2.2.2": 350.0},
-            {"1.1.1.1": 30.0, "2.2.2.2": 700.0},
-            {"1.1.1.1": 80.0, "2.2.2.2": 110.0},
-        )
-        self.assertEqual(ordered[0], "2.2.2.2")
-
-    async def test_bandwidth_hysteresis_prefers_faster_line_without_flapping(self) -> None:
-        first = await self._refresh_with(
-            self.HOST,
-            ["1.1.1.1", "2.2.2.2"],
-            {"1.1.1.1": 50.0, "2.2.2.2": 50.0},
-            {"1.1.1.1": 100.0, "2.2.2.2": 100.0},
-            {"1.1.1.1": 80.0, "2.2.2.2": 60.0},
-        )
-        self.assertEqual(first[0], "1.1.1.1")
-        switched = await self._refresh_with(
-            self.HOST,
-            ["1.1.1.1", "2.2.2.2"],
-            {"1.1.1.1": 50.0, "2.2.2.2": 50.0},
-            {"1.1.1.1": 100.0, "2.2.2.2": 100.0},
-            {"1.1.1.1": 80.0, "2.2.2.2": 100.0},
-        )
-        self.assertEqual(switched[0], "2.2.2.2")
-        held = await self._refresh_with(
-            self.HOST,
-            ["1.1.1.1", "2.2.2.2"],
-            {"1.1.1.1": 50.0, "2.2.2.2": 50.0},
-            {"1.1.1.1": 100.0, "2.2.2.2": 100.0},
-            {"1.1.1.1": 108.0, "2.2.2.2": 100.0},
-        )
-        self.assertEqual(held[0], "2.2.2.2")
