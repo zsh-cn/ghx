@@ -951,6 +951,11 @@ class GhxServer:
                 except (ConnectionError, OSError, asyncio.TimeoutError):
                     return
                 replayable = body is not None and request.method in IDEMPOTENT_METHODS
+                persistent_download = _is_persistent_download_request(
+                    request, replayable
+                )
+                if persistent_download:
+                    deadline = None
                 allow_non_idempotent = (
                     request.method in IDEMPOTENT_METHODS
                     or bool(config.RETRY_NON_IDEMPOTENT_POOL)
@@ -988,6 +993,27 @@ class GhxServer:
                                 skip_pool=skip_pool,
                             )
                         except ProxyError as exc:
+                            if persistent_download:
+                                if self._closing or _client_disconnected(client):
+                                    return
+                                open_retryable = getattr(exc, "retryable", False) or (
+                                    exc.status in (502, 503, 504)
+                                )
+                                if open_retryable:
+                                    retries_done += 1
+                                    skip_pool = True
+                                    self.stats.retries += 1
+                                    self._kick_refresh(request.host)
+                                    self._log(
+                                        f"{request.host} 下载上游尚未连接成功，"
+                                        f"持续换线重试（第 {retries_done} 次，"
+                                        f"{str(exc)}）",
+                                        level="Debug",
+                                    )
+                                    await self._retry_pause(
+                                        retries_done, None, persistent=True
+                                    )
+                                    continue
                             in_budget = deadline is None or time.monotonic() < deadline
                             if getattr(exc, "retryable", False) and in_budget:
                                 if free_left > 0:
@@ -1129,6 +1155,28 @@ class GhxServer:
                         in_budget = deadline is None or time.monotonic() < deadline
                         if pooled_conn:
                             self.pool.drop_key(pool_key)
+                        if (
+                            persistent_download
+                            and not state.started
+                            and can_replay
+                            and replay_ok
+                        ):
+                            if self._closing or _client_disconnected(client):
+                                return
+                            retries_done += 1
+                            skip_pool = True
+                            self.stats.retries += 1
+                            self._kick_refresh(request.host)
+                            self._log(
+                                f"{request.host} 下载响应尚未发出，持续换线重试"
+                                f"（第 {retries_done} 次，{type(exc).__name__}，"
+                                f"{state.phase}）",
+                                level="Debug",
+                            )
+                            await self._retry_pause(
+                                retries_done, None, persistent=True
+                            )
+                            continue
                         if (
                             not state.started
                             and can_replay
@@ -1735,8 +1783,11 @@ class GhxServer:
             return None
         return max(0.0, deadline - time.monotonic())
     @staticmethod
-    async def _retry_pause(retries_done: int, deadline: float | None) -> None:
-        delay = min(0.5, 0.05 * (2 ** min(3, max(0, retries_done - 1))))
+    async def _retry_pause(
+        retries_done: int, deadline: float | None, *, persistent: bool = False
+    ) -> None:
+        cap = 2.0 if persistent else 0.5
+        delay = min(cap, 0.05 * (2 ** min(5, max(0, retries_done - 1))))
         delay += random.uniform(0.0, 0.05)
         if deadline is not None:
             delay = min(delay, max(0.0, deadline - time.monotonic()))
@@ -2028,14 +2079,52 @@ class GhxServer:
         if not self.domain_set.match(host) and not self.allow_passthrough:
             await client.write(_error_response(403, f"{host} 不在加速范围内"))
             return
-        try:
-            upstream = self._track(
-                await self._open_stream(host, port, tls=False)
-            )
-        except ProxyError as exc:
-            await client.write(_error_response(exc.status, str(exc)))
+        persistent = _is_persistent_download_host(host)
+        retries_done = 0
+        upstream: Conn | None = None
+        while not self._closing:
+            if persistent and _client_disconnected(client):
+                return
+            try:
+                upstream = self._track(
+                    await self._open_stream(host, port, tls=False)
+                )
+                break
+            except ProxyError as exc:
+                retryable = getattr(exc, "retryable", False) or exc.status in (
+                    502,
+                    503,
+                    504,
+                )
+                if (
+                    not persistent
+                    or not retryable
+                    or self._closing
+                    or _client_disconnected(client)
+                ):
+                    with contextlib.suppress(Exception):
+                        await client.write(_error_response(exc.status, str(exc)))
+                    return
+                retries_done += 1
+                self.stats.retries += 1
+                self._kick_refresh(host)
+                self._log(
+                    f"{host} 下载隧道尚未建立，继续换线重试"
+                    f"（第 {retries_done} 次）",
+                    level="Debug",
+                )
+                await self._retry_pause(retries_done, None, persistent=True)
+        if upstream is None or _client_disconnected(client):
+            if upstream is not None:
+                await upstream.close()
+                self._conns.discard(upstream)
             return
-        await client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        try:
+            await client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        except Exception:
+            await upstream.close()
+            self._conns.discard(upstream)
+            return
         self.stats.requests += 1
         try:
             await self._pump(client, upstream)
@@ -2123,6 +2212,29 @@ def upgrade_to_https(request: "Request", domain_set: config.DomainSet) -> bool:
     request.scheme = "https"
     request.port = config.HTTPS_PORT_BASE
     return True
+def _is_persistent_download_host(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    return host in config.DOWNLOAD_RETRY_HOSTS
+def _is_persistent_download_request(request: Request, can_replay: bool) -> bool:
+    if not can_replay or request.method not in ("GET", "HEAD") or request.upgrade:
+        return False
+    host = request.host.lower().rstrip(".")
+    if _is_persistent_download_host(host):
+        return True
+    path = request.path.split("?", 1)[0]
+    parts = path.split("/")
+    return (
+        host in ("github.com", "www.github.com")
+        and len(parts) >= 6
+        and parts[3:5] == ["releases", "download"]
+    )
+def _client_disconnected(client: Conn) -> bool:
+    with contextlib.suppress(Exception):
+        if client.closed:
+            return True
+    reader = getattr(client, "reader", None)
+    at_eof = getattr(reader, "at_eof", None)
+    return bool(at_eof is not None and at_eof())
 def response_keep_alive(response: Response | None) -> bool:
     return bool(response is not None and response.keep_alive)
 def _is_pac_request(target: str) -> bool:

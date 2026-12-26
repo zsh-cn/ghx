@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -55,6 +55,12 @@ TLS_PROBE = True
 TLS_PROBE_LIMIT = 3
 BANDWIDTH_OPT_DOMAINS: tuple[str, ...] = (
     "release-assets.githubusercontent.com",
+)
+DOWNLOAD_RETRY_HOSTS: tuple[str, ...] = (
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-production-release-asset-2e65be.s3.amazonaws.com",
 )
 BANDWIDTH_SAMPLE_REPOS: tuple[str, ...] = (
     "BurntSushi/ripgrep",

@@ -964,6 +964,184 @@ class UploadRetryTest(unittest.IsolatedAsyncioTestCase):
         data = await self._send(self._chunked_post())
         self.assertIn(b"502", data.split(b"\r\n", 1)[0])
         self.assertEqual(self.upstream.conns, 1)
+class PersistentDownloadRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._old = {
+            name: getattr(config, name)
+            for name in ("RETRY_ATTEMPTS", "RETRY_POOL_FREE", "RETRY_BUDGET")
+        }
+        config.RETRY_ATTEMPTS = 1
+        config.RETRY_POOL_FREE = 0
+        config.RETRY_BUDGET = 0.01
+        self.host = "release-assets.githubusercontent.com"
+        self.upstream = _EchoKeepAliveUpstream()
+        self.up_port = await self.upstream.start()
+        domain_set = config.DomainSet(
+            {
+                self.host: config.DomainConfig(),
+                "github.com": config.DomainConfig(),
+                "test.local": config.DomainConfig(),
+            }
+        )
+        self.server = GhxServer(
+            _FakeResolver("127.0.0.1"), _FakeCerts(), domain_set
+        )
+        self.ports = await self.server.start(proxy_only=True)
+
+        async def fast_pause(*_args, **_kwargs):
+            return None
+
+        self.server._retry_pause = fast_pause
+
+    async def asyncTearDown(self) -> None:
+        await self.server.stop()
+        await self.upstream.stop()
+        for name, value in self._old.items():
+            setattr(config, name, value)
+
+    async def _send(self, raw: bytes) -> bytes:
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.ports["proxy"]
+        )
+        try:
+            writer.write(raw)
+            await writer.drain()
+            return await asyncio.wait_for(reader.read(-1), timeout=5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    def test_scope_only_covers_download_requests(self) -> None:
+        self.assertTrue(server._is_persistent_download_host(self.host))
+        self.assertFalse(server._is_persistent_download_host("raw.githubusercontent.com"))
+        release = Request.parse(
+            b"GET /o/r/releases/download/v1/a.zip HTTP/1.1\r\n"
+            b"Host: github.com\r\n\r\n"
+        )
+        page = Request.parse(
+            b"GET /o/r HTTP/1.1\r\nHost: github.com\r\n\r\n"
+        )
+        self.assertTrue(server._is_persistent_download_request(release, True))
+        self.assertFalse(server._is_persistent_download_request(page, True))
+        self.assertFalse(server._is_persistent_download_request(release, False))
+
+    async def test_download_connect_failure_retries_until_success(self) -> None:
+        real_open = self.server._open_upstream
+        calls = {"n": 0}
+
+        async def flaky(host, _scheme, _port, *, skip_pool=False):
+            calls["n"] += 1
+            if calls["n"] <= 6:
+                raise ProxyError(
+                    502,
+                    f"无法连接 {host}（连接超时）",
+                    retryable=calls["n"] % 2 == 0,
+                )
+            return await real_open(
+                host, "http", self.up_port, skip_pool=skip_pool
+            )
+
+        self.server._open_upstream = flaky
+        raw = (
+            f"GET http://{self.host}:{self.up_port}/asset HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:120])
+        self.assertNotIn(b"ghx:", data)
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(calls["n"], 7)
+        self.assertGreaterEqual(self.server.stats.retries, 6)
+
+    async def test_download_pre_response_disconnect_keeps_retrying(self) -> None:
+        real_relay = self.server._relay_response
+        calls = {"n": 0}
+
+        async def flaky_relay(client, upstream, request, state, head_timeout=None):
+            calls["n"] += 1
+            if calls["n"] <= 5:
+                state.phase = "await_response"
+                raise server.PeerClosedError("上游提前关闭")
+            return await real_relay(
+                client, upstream, request, state, head_timeout
+            )
+
+        self.server._relay_response = flaky_relay
+        raw = (
+            f"GET http://{self.host}:{self.up_port}/asset HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.up_port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:120])
+        self.assertTrue(data.endswith(b"got:"))
+        self.assertEqual(calls["n"], 6)
+
+    async def test_ordinary_page_still_obeys_retry_limits(self) -> None:
+        calls = {"n": 0}
+
+        async def denied(*_args, **_kwargs):
+            calls["n"] += 1
+            raise ProxyError(502, "无法连接 test.local（连接超时）", retryable=True)
+
+        self.server._open_upstream = denied
+        raw = (
+            b"GET http://test.local/page HTTP/1.1\r\n"
+            b"Host: test.local\r\nConnection: close\r\n\r\n"
+        )
+        data = await self._send(raw)
+        self.assertTrue(data.startswith(b"HTTP/1.1 502"), data[:80])
+        self.assertEqual(calls["n"], 1)
+
+    async def test_connect_tunnel_retries_before_200(self) -> None:
+        raw_server = None
+
+        async def serve_blob(_reader, writer):
+            writer.write(b"tunnel-payload")
+            await writer.drain()
+            writer.close()
+
+        raw_server = await asyncio.start_server(serve_blob, "127.0.0.1", 0)
+        raw_port = raw_server.sockets[0].getsockname()[1]
+        real_open_stream = self.server._open_stream
+        calls = {"n": 0}
+
+        async def flaky_stream(host, port, *, tls=False):
+            calls["n"] += 1
+            if calls["n"] <= 5:
+                raise ProxyError(502, f"无法连接 {host}（连接超时）", retryable=True)
+            reader, writer = await asyncio.open_connection("127.0.0.1", raw_port)
+            conn = server.Conn(reader, writer)
+            conn.host, conn.port = host, port
+            return conn
+
+        self.server._open_stream = flaky_stream
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.ports["proxy"]
+        )
+        try:
+            writer.write(
+                f"CONNECT {self.host}:443 HTTP/1.1\r\n"
+                f"Host: {self.host}:443\r\n\r\n".encode()
+            )
+            await writer.drain()
+            head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=5
+            )
+            self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+            payload = await asyncio.wait_for(reader.read(-1), timeout=5)
+            self.assertEqual(payload, b"tunnel-payload")
+            self.assertEqual(calls["n"], 6)
+            self.assertEqual(self.server.stats.retries, 5)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            raw_server.close()
+            await raw_server.wait_closed()
+            self.server._open_stream = real_open_stream
+
+
 class PacTextTest(unittest.TestCase):
     def test_patterns_become_sh_exp_match(self) -> None:
         server, _ = _make_server()
