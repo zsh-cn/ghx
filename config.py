@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -116,6 +116,9 @@ UPSTREAM_REUSE_PROBE_TIMEOUT = 0.05
 KICK_REFRESH_MIN_INTERVAL = 10.0
 HEDGE_DELAY = 0.3
 HEDGE_WIDTH = 2
+DIAL_TCP_TIMEOUT = 3.5
+DIAL_STAGGER_TIMEOUT = 2.0
+DIAL_MAX_INFLIGHT = 6
 MAX_REPLAY_BODY = 64 * 1024
 FAILURE_COOLDOWN = 30.0
 FAILURE_COOLDOWN_MAX = 300.0

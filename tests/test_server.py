@@ -1145,3 +1145,77 @@ class _DialFallbackTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(got, sentinel)
         self.assertEqual(calls, [["185.199.108.133"], [ipv6]])
+
+
+class _RaceOverflowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_race_escalates_beyond_width_when_first_two_stall(self) -> None:
+        proxy = GhxServer(None, None, config.DomainSet({"unit.test": config.DomainConfig()}))
+        started: list[str] = []
+        sentinel = object()
+
+        async def fake_dial(_host, ip, _port, _tls, _cfg):
+            started.append(ip)
+            if ip in ("10.0.0.1", "10.0.0.2"):
+                await asyncio.sleep(30)
+            return sentinel
+
+        proxy._dial = fake_dial
+        old_stagger = config.DIAL_STAGGER_TIMEOUT
+        old_delay = config.HEDGE_DELAY
+        config.DIAL_STAGGER_TIMEOUT = 0.15
+        config.HEDGE_DELAY = 0.02
+        try:
+            conn, _errors = await asyncio.wait_for(
+                proxy._race(
+                    "unit.test",
+                    ["10.0.0.1", "10.0.0.2", "10.0.0.3"],
+                    443,
+                    True,
+                    config.DomainConfig(),
+                ),
+                timeout=3.0,
+            )
+        finally:
+            config.DIAL_STAGGER_TIMEOUT = old_stagger
+            config.HEDGE_DELAY = old_delay
+        self.assertIs(conn, sentinel)
+        self.assertIn("10.0.0.3", started)
+
+    async def test_dial_prefers_known_sni_from_resolver(self) -> None:
+        from unittest import mock
+        host = "release-assets.githubusercontent.com"
+        certs = mock.Mock()
+        certs.client_context.return_value = object()
+
+        class KnownSniResolver:
+            def known_sni(self, _h, _ip):
+                return True, host
+
+        proxy = GhxServer(KnownSniResolver(), certs, config.DomainSet({host: config.DomainConfig(tls_sni=False)}))
+        seen_sni: list[str | None] = []
+
+        class FakeTls:
+            def __init__(self, *_a, server_hostname=None, **_k):
+                self.sni = server_hostname
+
+            async def handshake(self, _t):
+                seen_sni.append(self.sni)
+
+        class W:
+            def get_extra_info(self, _n):
+                return None
+            def close(self):
+                pass
+
+        async def fake_open(*_a, **_k):
+            return object(), W()
+
+        with (
+            mock.patch("asyncio.open_connection", new=fake_open),
+            mock.patch.object(server, "TlsStream", FakeTls),
+            mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)),
+            mock.patch.object(GhxServer, "_note_success", lambda *_a, **_k: None),
+        ):
+            conn = await proxy._dial(host, "2606:50c0:8001::154", 443, True, config.DomainConfig(tls_sni=False))
+        self.assertIsNotNone(conn)
+        self.assertEqual(seen_sni, [host])

@@ -60,6 +60,7 @@ class DomainResolver:
         self._tls_elapsed: dict[tuple[str, str, int], tuple[float | None, float]] = {}
         self._bw_mbps: dict[tuple[str, str, int], tuple[float | None, float]] = {}
         self._bw_sample: dict[str, tuple[str | None, float]] = {}
+        self._sni_ok: dict[tuple[str, str], str | None] = {}
         self._health: dict[tuple[str, str], _IpHealth] = {}
         self._best: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -222,6 +223,7 @@ class DomainResolver:
             self._tls_elapsed.pop(key, None)
         for key in [k for k in self._bw_mbps if k[1] == ip]:
             self._bw_mbps.pop(key, None)
+        self._sni_ok.pop((host, ip), None)
         order = self._addresses.get(host)
         if order and ip in order:
             order.remove(ip)
@@ -506,9 +508,15 @@ class DomainResolver:
                         writer.close()
             elapsed = (time.perf_counter() - started) * 1000.0
             self._tls_elapsed[key] = (elapsed, now + config.ELAPSED_TTL_OK)
+            self._sni_ok[(host, ip)] = server_name
             return elapsed
         self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
         return None
+    def known_sni(self, host: str, ip: str) -> tuple[bool, str | None]:
+        key = ((host or "").strip().lower().rstrip("."), (ip or "").strip())
+        if key not in self._sni_ok:
+            return False, None
+        return True, self._sni_ok[key]
     def _bandwidth_enabled(self, host: str, port: int) -> bool:
         plain = (config.HTTP_PORT_BASE, config.GIT_PORT_BASE, config.SSH_PORT_BASE)
         return (
@@ -742,6 +750,7 @@ class DomainResolver:
             duration = time.perf_counter() - first_at
             if duration < 0.2 or received < 8192:
                 raise ValueError("样本量不足")
+            self._sni_ok[(host, ip)] = server_name
             return received * 8.0 / duration / 1000000.0
         finally:
             if writer is not None:

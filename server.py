@@ -1439,6 +1439,7 @@ class GhxServer:
         cfg: config.DomainConfig,
     ) -> tuple[Conn | None, list[str]]:
         width = max(1, min(int(config.HEDGE_WIDTH), len(tries)))
+        max_inflight = max(width, min(int(config.DIAL_MAX_INFLIGHT), len(tries)))
         errors: list[str] = []
         pending: dict[asyncio.Task, str] = {}
         next_index = 0
@@ -1451,10 +1452,16 @@ class GhxServer:
         try:
             launch(1)
             while pending:
-                hedge = len(pending) < width and next_index < len(tries)
+                more_room = next_index < len(tries) and len(pending) < max_inflight
+                if len(pending) < width and more_room:
+                    wait_for: float | None = float(config.HEDGE_DELAY)
+                elif more_room:
+                    wait_for = float(config.DIAL_STAGGER_TIMEOUT)
+                else:
+                    wait_for = None
                 done, still = await asyncio.wait(
                     set(pending),
-                    timeout=config.HEDGE_DELAY if hedge else None,
+                    timeout=wait_for,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 done_ips = {task: pending[task] for task in done}
@@ -1498,7 +1505,10 @@ class GhxServer:
                     )
                     self._note_failure(host, ip, str(exc), penalty=penalty)
                     self._log(f"{host} 的 {ip} 连接失败：{exc}", level="Debug")
-                launch(width)
+                if len(pending) < width:
+                    launch(width)
+                elif not done and len(pending) < max_inflight and next_index < len(tries):
+                    launch(min(max_inflight, len(pending) + 1))
             return None, errors
         finally:
             for task in pending:
@@ -1528,14 +1538,25 @@ class GhxServer:
         attempts: list[str | None] = [sni]
         if tls and not sni:
             attempts.append(host)
+        if tls:
+            known_fn = getattr(self.resolver, "known_sni", None)
+            if known_fn is not None:
+                has_known, known_value = known_fn(host, ip)
+                if has_known:
+                    attempts = [known_value] + [
+                        item for item in attempts if item != known_value
+                    ]
         last_exc: BaseException | None = None
+        tcp_timeout = min(
+            float(config.CONNECT_TIMEOUT), float(config.DIAL_TCP_TIMEOUT)
+        )
         for index, server_name in enumerate(attempts):
             started = loop.time()
             writer = None
             handshaking = False
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(ip, port), config.CONNECT_TIMEOUT
+                    asyncio.open_connection(ip, port), tcp_timeout
                 )
                 self._tune_socket(writer)
                 conn = Conn(reader, writer)
@@ -1554,7 +1575,7 @@ class GhxServer:
                 )
                 hs_timeout = config.TLS_HANDSHAKE_TIMEOUT
                 if server_name is None and index + 1 < len(attempts):
-                    hs_timeout = min(hs_timeout, 4.0)
+                    hs_timeout = min(hs_timeout, 3.0)
                 await stream.handshake(hs_timeout)
                 self._verify_peer(stream, host, cfg)
                 conn.tls = stream
@@ -1574,7 +1595,7 @@ class GhxServer:
                     )
                 ):
                     self._log(
-                        f"{host} 的 {ip} 未带服务名时握手失败，按域名重试一次",
+                        f"{host} 的 {ip} 首次握手失败，换用{'域名 SNI' if server_name is None else '无 SNI'}重试一次",
                         level="Debug",
                     )
                     continue
