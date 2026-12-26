@@ -193,3 +193,121 @@ class ReleaseAssetsCandidateTest(unittest.IsolatedAsyncioTestCase):
             443,
         )
         self.assertEqual(targets[:2], ["1.1.1.1", "2606:50c0:8001::154"])
+
+
+import asyncio as _asyncio
+import time as _time
+
+
+class _FakeDnsRelease(_FakeDns):
+    async def resolve6(self, domain: str) -> list[str]:
+        return []
+
+
+class ReleaseBandwidthOptTest(unittest.IsolatedAsyncioTestCase):
+    HOST = "release-opt.test"
+    OTHER = "other-release.test"
+
+    def setUp(self) -> None:
+        import ssl
+        self._tmp = tempfile.TemporaryDirectory()
+        self.endpoints = Endpoints(Path(self._tmp.name) / "endpoints.json")
+        self.logs: list[str] = []
+        self.resolver = DomainResolver(
+            self.endpoints,
+            domain_set=config.DomainSet(
+                {
+                    self.HOST: config.DomainConfig(tls_sni=False, tls_ignore_name_mismatch=True),
+                    self.OTHER: config.DomainConfig(tls_sni=False, tls_ignore_name_mismatch=True),
+                }
+            ),
+            log=lambda m, level="Info", **_k: self.logs.append(m),
+            tls_context=ssl.create_default_context(),
+        )
+        self._old_ipv6 = config.IPV6
+        self._old_domains = config.BANDWIDTH_OPT_DOMAINS
+        config.IPV6 = "off"
+        config.BANDWIDTH_OPT_DOMAINS = (self.HOST,)
+
+    def tearDown(self) -> None:
+        config.IPV6 = self._old_ipv6
+        config.BANDWIDTH_OPT_DOMAINS = self._old_domains
+        self.resolver.shutdown()
+        self._tmp.cleanup()
+
+    async def _refresh_with(
+        self,
+        host: str,
+        dns_ips: list[str],
+        tcp_ms: dict,
+        tls_ms: dict,
+        bw: dict,
+    ) -> list[str]:
+        self.resolver.dns = _FakeDnsRelease(dns_ips)
+        with (
+            mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=tcp_ms.get(ip))),
+            mock.patch.object(self.resolver, "_probe_tls", new=lambda _h, ip, _p: _asyncio.sleep(0, result=tls_ms.get(ip))),
+            mock.patch.object(self.resolver, "_bandwidth_sample", new=lambda _h: _asyncio.sleep(0, result="/sample?x=1")),
+            mock.patch.object(self.resolver, "_probe_bandwidth", new=lambda _h, ip, _p, _s: _asyncio.sleep(0, result=bw.get(ip))),
+        ):
+            return await self.resolver.refresh(host, force=True)
+
+    async def test_bandwidth_and_latency_combined_ranking(self) -> None:
+        ips = ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
+        ordered = await self._refresh_with(
+            self.HOST,
+            ips,
+            {"1.1.1.1": 50.0, "2.2.2.2": 100.0, "3.3.3.3": 80.0},
+            {"1.1.1.1": 120.0, "2.2.2.2": 160.0, "3.3.3.3": 150.0},
+            {"1.1.1.1": 1.0, "2.2.2.2": 20.0, "3.3.3.3": 5.0},
+        )
+        self.assertEqual(ordered[0], "2.2.2.2")
+        self.assertLess(ordered.index("3.3.3.3"), ordered.index("1.1.1.1"))
+
+    async def test_bandwidth_all_failed_falls_back_to_latency_order(self) -> None:
+        ordered = await self._refresh_with(
+            self.HOST,
+            ["1.1.1.1", "2.2.2.2"],
+            {"1.1.1.1": 20.0, "2.2.2.2": 80.0},
+            {},
+            {},
+        )
+        self.assertEqual(ordered[0], "1.1.1.1")
+
+    async def test_other_domains_do_not_trigger_bandwidth_probe(self) -> None:
+        called = False
+        async def fake_bw(*_a, **_k):
+            nonlocal called
+            called = True
+            return 10.0
+
+        async def forbid_sample(_h):
+            raise AssertionError("should not sample")
+
+        self.resolver.dns = _FakeDnsRelease(["9.9.9.9"])
+        with (
+            mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=10.0)),
+            mock.patch.object(self.resolver, "_bandwidth_sample", new=forbid_sample),
+            mock.patch.object(self.resolver, "_probe_bandwidth", new=fake_bw),
+        ):
+            ordered = await self.resolver.refresh(self.OTHER, force=True)
+        self.assertFalse(called)
+        self.assertEqual(ordered, ["9.9.9.9"])
+
+    async def test_probe_bandwidth_uses_cache_and_skips_network_on_hit(self) -> None:
+        self.resolver._bw_mbps[(self.HOST, "1.2.3.4", 443)] = (12.5, _time.monotonic() + 100.0)
+        with mock.patch.object(self.resolver, "_probe_bandwidth_once", new=mock.AsyncMock()) as inner:
+            got = await self.resolver._probe_bandwidth(self.HOST, "1.2.3.4", 443, "/x")
+        self.assertEqual(got, 12.5)
+        inner.assert_not_called()
+
+    def test_bandwidth_targets_cover_both_families(self) -> None:
+        measured = ["1.1.1.1", "2.2.2.2", "2606:50c0:8001::154", "2606:50c0:8002::154"]
+        latency = {ip: 10.0 for ip in measured}
+        tls_map = {ip: 20.0 for ip in measured}
+        targets = self.resolver._bandwidth_targets(
+            self.HOST, measured, latency, tls_map,
+            lambda ip: 10.0 if ":" not in ip else 50.0, _time.monotonic(),
+        )
+        self.assertIn("2606:50c0:8001::154", targets)
+        self.assertIn("1.1.1.1", targets)

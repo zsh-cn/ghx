@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -53,6 +53,22 @@ MAX_CANDIDATES = 8
 MAX_MEASURE_CANDIDATES = 12
 TLS_PROBE = True
 TLS_PROBE_LIMIT = 3
+BANDWIDTH_OPT_DOMAINS: tuple[str, ...] = (
+    "release-assets.githubusercontent.com",
+)
+BANDWIDTH_SAMPLE_REPOS: tuple[str, ...] = (
+    "BurntSushi/ripgrep",
+    "cli/cli",
+    "git-for-windows/git",
+)
+BANDWIDTH_PROBE_LIMIT = 6
+BANDWIDTH_PROBE_CONCURRENCY = 6
+BANDWIDTH_PROBE_WINDOW = 1.5
+BANDWIDTH_PROBE_TIMEOUT = 3.5
+BANDWIDTH_PROBE_MAX_BYTES = 1048576
+BANDWIDTH_REF_BYTES = 20 * 1024 * 1024
+BANDWIDTH_CACHE_TTL = 180.0
+BANDWIDTH_SAMPLE_TTL = 300.0
 RESPONSE_HEAD_TIMEOUT = 30.0
 POOL = True
 POOL_TTL = 45.0

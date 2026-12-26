@@ -2,11 +2,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import json
 import random
 import ssl
 import time
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 import certs as certmod
 import config
 from dnsclient import DnsClient
@@ -17,6 +21,10 @@ HYSTERESIS = 1.3
 FAILURE_PENALTY = 120.0
 TCP_TO_TLS_FACTOR = 2.0
 TCP_TO_TLS_EXTRA = 40.0
+BANDWIDTH_SAMPLE_FAIL_TTL = 60.0
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 @dataclass
 class _IpHealth:
     fails: int = 0
@@ -50,6 +58,8 @@ class DomainResolver:
         self._domain_address: dict[tuple[str, str], float] = {}
         self._elapsed: dict[tuple[str, int], tuple[float | None, float]] = {}
         self._tls_elapsed: dict[tuple[str, str, int], tuple[float | None, float]] = {}
+        self._bw_mbps: dict[tuple[str, str, int], tuple[float | None, float]] = {}
+        self._bw_sample: dict[str, tuple[str | None, float]] = {}
         self._health: dict[tuple[str, str], _IpHealth] = {}
         self._best: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -210,6 +220,8 @@ class DomainResolver:
             self._elapsed.pop(key, None)
         for key in [k for k in self._tls_elapsed if k[1] == ip]:
             self._tls_elapsed.pop(key, None)
+        for key in [k for k in self._bw_mbps if k[1] == ip]:
+            self._bw_mbps.pop(key, None)
         order = self._addresses.get(host)
         if order and ip in order:
             order.remove(ip)
@@ -291,6 +303,11 @@ class DomainResolver:
                     for ip, value in zip(missing, retried):
                         latency[ip] = value
             tls_latency: dict[str, float | None] = {}
+            bw_sample_task = (
+                asyncio.create_task(self._bandwidth_sample(host))
+                if self._bandwidth_enabled(host, port)
+                else None
+            )
             probe_ips = self._probe_targets(host, measured_ips, latency, port)
             if probe_ips:
                 probed = await asyncio.gather(
@@ -310,16 +327,53 @@ class DomainResolver:
                 if base is None:
                     return None
                 return base * TCP_TO_TLS_FACTOR + TCP_TO_TLS_EXTRA
+            bw_mbps: dict[str, float | None] = {}
+            bandwidth_active = False
+            if self._bandwidth_enabled(host, port):
+                sample = await bw_sample_task if bw_sample_task is not None else None
+                if sample:
+                    bw_targets = self._bandwidth_targets(
+                        host, measured_ips, latency, tls_latency, estimate, now
+                    )
+                    bw_gate = asyncio.Semaphore(
+                        max(1, int(config.BANDWIDTH_PROBE_CONCURRENCY))
+                    )
+                    async def measure_bw(ip: str) -> tuple[str, float | None]:
+                        async with bw_gate:
+                            return ip, await self._probe_bandwidth(
+                                host, ip, port, sample
+                            )
+                    if bw_targets:
+                        for ip, value in await asyncio.gather(
+                            *(measure_bw(ip) for ip in bw_targets)
+                        ):
+                            bw_mbps[ip] = value
+                    bandwidth_active = any(
+                        value is not None and value > 0
+                        for value in bw_mbps.values()
+                    )
             def weight(ip: str) -> tuple[int, float]:
                 health = self._health.get((host, ip))
                 if health is not None and health.cooldown > now:
-                    return (2, float("inf"))
+                    return (3 if bandwidth_active else 2, float("inf"))
                 value = estimate(ip)
                 if value is None and health is not None and health.latency > 0:
                     value = health.latency
+                penalty = FAILURE_PENALTY * (health.fails if health else 0)
+                if bandwidth_active:
+                    mbps = bw_mbps.get(ip)
+                    if mbps is not None and mbps > 0 and value is not None:
+                        ref_ms = (
+                            float(config.BANDWIDTH_REF_BYTES) * 8.0
+                            / (mbps * 1000000.0)
+                            * 1000.0
+                        )
+                        return (0, value + ref_ms + penalty)
+                    if value is not None:
+                        return (1, value + penalty)
+                    return (2, float("inf"))
                 if value is None:
                     return (1, float("inf"))
-                penalty = FAILURE_PENALTY * (health.fails if health else 0)
                 return (0, value + penalty)
             index = {ip: position for position, ip in enumerate(ordered)}
             ordered = sorted(ordered, key=lambda ip: (weight(ip), index[ip]))
@@ -342,11 +396,23 @@ class DomainResolver:
             self._addresses[host] = ordered
             self.endpoints.add(host)
             if previous_order != ordered:
-                top = ", ".join(
-                    f"{ip} {estimate(ip):.0f}ms"
-                    for ip in ordered[: config.MAX_IP_COUNT]
-                    if estimate(ip) is not None
-                ) or ", ".join(ordered[: config.MAX_IP_COUNT])
+                if bandwidth_active:
+                    labels: list[str] = []
+                    for ip in ordered[: config.MAX_IP_COUNT]:
+                        est = estimate(ip)
+                        mbps = bw_mbps.get(ip)
+                        label = f"{est:.0f}ms" if est is not None else "-"
+                        if mbps is not None and mbps > 0:
+                            label += f" {mbps:.1f}Mbps"
+                        labels.append(f"{ip} {label}")
+                    top = ", ".join(labels)
+                else:
+                    top = ", ".join(
+                        f"{ip} {estimate(ip):.0f}ms"
+                        for ip in ordered[: config.MAX_IP_COUNT]
+                        if estimate(ip) is not None
+                    )
+                top = top or ", ".join(ordered[: config.MAX_IP_COUNT])
                 self.log(f"{host} -> [{top}]", level="Info")
             else:
                 self.log(f"刷新 {host}：{len(ordered)} 个候选，顺序未变", level="Debug")
@@ -443,6 +509,244 @@ class DomainResolver:
             return elapsed
         self._tls_elapsed[key] = (None, now + config.ELAPSED_TTL_BAD)
         return None
+    def _bandwidth_enabled(self, host: str, port: int) -> bool:
+        plain = (config.HTTP_PORT_BASE, config.GIT_PORT_BASE, config.SSH_PORT_BASE)
+        return (
+            host in config.BANDWIDTH_OPT_DOMAINS
+            and port not in plain
+            and self._tls_ctx is not None
+            and bool(config.TLS_PROBE)
+        )
+    def _bandwidth_targets(
+        self,
+        host: str,
+        measured_ips: list[str],
+        latency: dict[str, float | None],
+        tls_latency: dict[str, float | None],
+        estimate: Callable[[str], float | None],
+        now: float,
+    ) -> list[str]:
+        limit = max(1, int(config.BANDWIDTH_PROBE_LIMIT))
+        pool = [
+            ip
+            for ip in measured_ips
+            if latency.get(ip) is not None or tls_latency.get(ip) is not None
+        ]
+        pool.sort(
+            key=lambda ip: (
+                estimate(ip) if estimate(ip) is not None else float("inf")
+            )
+        )
+        eligible: list[str] = []
+        for ip in pool:
+            health = self._health.get((host, ip))
+            if health is not None and health.cooldown > now:
+                continue
+            if ip not in eligible:
+                eligible.append(ip)
+        picked: list[str] = []
+        for is_v6 in (True, False):
+            found = next(
+                (ip for ip in eligible if (":" in ip) == is_v6), None
+            )
+            if found is not None and found not in picked:
+                picked.append(found)
+        for ip in eligible:
+            if len(picked) >= limit:
+                break
+            if ip not in picked:
+                picked.append(ip)
+        return picked[:limit]
+    async def _bandwidth_sample(self, host: str) -> str | None:
+        now = time.monotonic()
+        hit = self._bw_sample.get(host)
+        if hit is not None and now < hit[1]:
+            return hit[0]
+        loop = asyncio.get_running_loop()
+        try:
+            value = await asyncio.wait_for(
+                loop.run_in_executor(None, self._fetch_sample_sync, host),
+                timeout=15.0,
+            )
+        except Exception:
+            value = None
+        ttl = config.BANDWIDTH_SAMPLE_TTL if value else BANDWIDTH_SAMPLE_FAIL_TTL
+        self._bw_sample[host] = (value, time.monotonic() + ttl)
+        return value
+    def _fetch_sample_sync(self, host: str) -> str | None:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+        agent = f"ghx/{config.VERSION}"
+        for repo in config.BANDWIDTH_SAMPLE_REPOS:
+            try:
+                req = urllib.request.Request(
+                    f"https://api.github.com/repos/{repo}/releases/latest",
+                    headers={
+                        "User-Agent": agent,
+                        "Accept": "application/vnd.github+json",
+                    },
+                )
+                with opener.open(req, timeout=6.0) as resp:
+                    payload = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+                assets = payload.get("assets") if isinstance(payload, dict) else None
+                if not isinstance(assets, list):
+                    continue
+                choices = []
+                for item in assets:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "")
+                    url = item.get("browser_download_url")
+                    size = int(item.get("size") or 0)
+                    if not url or size < 2000000:
+                        continue
+                    if name.endswith((".sha256", ".sha512", ".sig", ".txt", ".asc")):
+                        continue
+                    choices.append((size, str(url)))
+                if not choices:
+                    continue
+                target_url = max(choices)[1]
+                req2 = urllib.request.Request(
+                    target_url, headers={"User-Agent": agent}
+                )
+                location = None
+                try:
+                    with opener.open(req2, timeout=6.0) as resp2:
+                        location = resp2.headers.get("Location")
+                except urllib.error.HTTPError as exc:
+                    location = exc.headers.get("Location")
+                    exc.close()
+                if not location:
+                    continue
+                parts = urlsplit(location)
+                if (
+                    parts.scheme != "https"
+                    or (parts.hostname or "").lower() != host
+                ):
+                    continue
+                return parts.path + (f"?{parts.query}" if parts.query else "")
+            except Exception:
+                continue
+        return None
+    async def _probe_bandwidth(
+        self, host: str, ip: str, port: int, path_query: str
+    ) -> float | None:
+        key = (host, ip, port)
+        now = time.monotonic()
+        hit = self._bw_mbps.get(key)
+        if hit is not None and now < hit[1]:
+            return hit[0]
+        cfg = self.domain_set.config_or_default(host)
+        sni = cfg.sni_for(host, ip)
+        attempts: list[str | None] = [sni]
+        if not sni:
+            attempts.append(host)
+        value: float | None = None
+        for server_name in attempts:
+            try:
+                value = await asyncio.wait_for(
+                    self._probe_bandwidth_once(
+                        host, ip, port, path_query, server_name
+                    ),
+                    timeout=6.5,
+                )
+                break
+            except Exception:
+                continue
+        ttl = config.BANDWIDTH_CACHE_TTL if value is not None else config.ELAPSED_TTL_BAD
+        self._bw_mbps[key] = (value, time.monotonic() + ttl)
+        return value
+    async def _probe_bandwidth_once(
+        self,
+        host: str,
+        ip: str,
+        port: int,
+        path_query: str,
+        server_name: str | None,
+    ) -> float:
+        ctx = self._tls_ctx
+        if ctx is None:
+            raise ValueError("没有 TLS 上下文")
+        cfg = self.domain_set.config_or_default(host)
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port),
+                min(config.SPEED_CONNECT_TIMEOUT, 3.0),
+            )
+            stream = TlsStream(
+                reader,
+                writer,
+                ctx,
+                server_side=False,
+                server_hostname=server_name,
+            )
+            hs_timeout = 2.0 if server_name is None else 3.0
+            await stream.handshake(min(config.TLS_HANDSHAKE_TIMEOUT, hs_timeout))
+            names = certmod.cert_names(stream.peer_cert())
+            if not names or not certmod.verify_peer(
+                names, host, cfg.tls_ignore_name_mismatch
+            ):
+                raise ValueError("证书与域名不符")
+            request = (
+                f"GET {path_query} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"User-Agent: ghx/{config.VERSION}\r\n"
+                f"Range: bytes=0-{int(config.BANDWIDTH_PROBE_MAX_BYTES) - 1}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            await stream.write(request)
+            deadline = time.perf_counter() + float(config.BANDWIDTH_PROBE_TIMEOUT)
+            header_buf = bytearray()
+            while b"\r\n\r\n" not in header_buf:
+                left = deadline - time.perf_counter()
+                if left <= 0:
+                    raise asyncio.TimeoutError("等待响应头超时")
+                chunk = await asyncio.wait_for(stream.read(16384), left)
+                if not chunk:
+                    raise ConnectionError("响应前连接断开")
+                header_buf.extend(chunk)
+                if len(header_buf) > 65536:
+                    raise ValueError("响应头过大")
+            head, rest = bytes(header_buf).split(b"\r\n\r\n", 1)
+            parts = head.split(b"\r\n", 1)[0].split(b" ")
+            status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if status not in (200, 206):
+                raise ValueError(f"状态码 {status} 不适合测速")
+            received = len(rest)
+            first_at = time.perf_counter()
+            max_bytes = max(65536, int(config.BANDWIDTH_PROBE_MAX_BYTES))
+            window = max(0.5, float(config.BANDWIDTH_PROBE_WINDOW))
+            while True:
+                now_perf = time.perf_counter()
+                since_first = now_perf - first_at
+                if (
+                    since_first >= window
+                    or (received >= max_bytes and since_first >= 0.3)
+                    or now_perf >= deadline
+                ):
+                    break
+                left = min(window - since_first, deadline - now_perf)
+                try:
+                    chunk = await asyncio.wait_for(
+                        stream.read(65536), max(0.05, left)
+                    )
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                received += len(chunk)
+            duration = time.perf_counter() - first_at
+            if duration < 0.2 or received < 8192:
+                raise ValueError("样本量不足")
+            return received * 8.0 / duration / 1000000.0
+        finally:
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    writer.close()
     async def _measure(
         self,
         host: str,
