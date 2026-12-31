@@ -104,12 +104,25 @@ datas = [(icon, ".") for icon in ICONS]
 if OPENSSL_CNF is not None:
     datas.append((OPENSSL_CNF.as_posix(), "openssl"))
 
+GDA_HIDDENIMPORTS = [
+    "gda",
+    "gda.gui",
+    "gda.manager",
+    "gda.gitclone",
+    "gda.downloader",
+    "gda.optimizer",
+    "gda.api",
+    "gda.transport",
+    "gda.settings",
+    "gda.parser",
+]
+
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=GDA_HIDDENIMPORTS,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

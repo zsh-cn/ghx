@@ -173,10 +173,8 @@ class ReleaseAssetsCandidateTest(unittest.IsolatedAsyncioTestCase):
         async def fake_open(*_args, **_kwargs):
             return object(), Writer()
 
-        with (
-            mock.patch.object(resolver_mod.asyncio, "open_connection", new=fake_open),
-            mock.patch.object(resolver_mod, "TlsStream", FakeTls),
-        ):
+        with mock.patch.object(resolver_mod.asyncio, "open_connection", new=fake_open), \
+                mock.patch.object(resolver_mod, "TlsStream", FakeTls):
             elapsed = await resolver._probe_tls(host, "185.199.108.133", 443)
 
         self.assertIsNotNone(elapsed)
@@ -244,12 +242,10 @@ class ReleaseBandwidthOptTest(unittest.IsolatedAsyncioTestCase):
         bw: dict,
     ) -> list[str]:
         self.resolver.dns = _FakeDnsRelease(dns_ips)
-        with (
-            mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=tcp_ms.get(ip))),
-            mock.patch.object(self.resolver, "_probe_tls", new=lambda _h, ip, _p: _asyncio.sleep(0, result=tls_ms.get(ip))),
-            mock.patch.object(self.resolver, "_bandwidth_sample", new=lambda _h: _asyncio.sleep(0, result="/sample?x=1")),
-            mock.patch.object(self.resolver, "_probe_bandwidth", new=lambda _h, ip, _p, _s: _asyncio.sleep(0, result=bw.get(ip))),
-        ):
+        with mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=tcp_ms.get(ip))), \
+                mock.patch.object(self.resolver, "_probe_tls", new=lambda _h, ip, _p: _asyncio.sleep(0, result=tls_ms.get(ip))), \
+                mock.patch.object(self.resolver, "_bandwidth_sample", new=lambda _h: _asyncio.sleep(0, result="/sample?x=1")), \
+                mock.patch.object(self.resolver, "_probe_bandwidth", new=lambda _h, ip, _p, _s: _asyncio.sleep(0, result=bw.get(ip))):
             return await self.resolver.refresh(host, force=True)
 
     async def test_bandwidth_and_latency_combined_ranking(self) -> None:
@@ -285,11 +281,9 @@ class ReleaseBandwidthOptTest(unittest.IsolatedAsyncioTestCase):
             raise AssertionError("should not sample")
 
         self.resolver.dns = _FakeDnsRelease(["9.9.9.9"])
-        with (
-            mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=10.0)),
-            mock.patch.object(self.resolver, "_bandwidth_sample", new=forbid_sample),
-            mock.patch.object(self.resolver, "_probe_bandwidth", new=fake_bw),
-        ):
+        with mock.patch.object(self.resolver, "_measure", new=lambda _h, ip, _p, **_k: _asyncio.sleep(0, result=10.0)), \
+                mock.patch.object(self.resolver, "_bandwidth_sample", new=forbid_sample), \
+                mock.patch.object(self.resolver, "_probe_bandwidth", new=fake_bw):
             ordered = await self.resolver.refresh(self.OTHER, force=True)
         self.assertFalse(called)
         self.assertEqual(ordered, ["9.9.9.9"])

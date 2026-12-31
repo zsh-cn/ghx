@@ -391,6 +391,10 @@ class GhxApp(tk.Tk):
         self.shutdown()
         self.destroy()
     def shutdown(self) -> None:
+        with contextlib.suppress(Exception):
+            from gda.gui import close_embedded
+
+            close_embedded(self)
         tray = self._tray
         if tray is not None:
             tray.close()
@@ -417,12 +421,16 @@ class GhxApp(tk.Tk):
         advanced.add_separator()
         advanced.add_command(label="恢复默认设置", command=self._reset_settings)
         menubar.add_cascade(label="高级", menu=advanced)
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        tools_menu.add_command(label="下载加速…", command=self._open_download_accelerator)
+        menubar.add_cascade(label="工具", menu=tools_menu)
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="关于", command=self._show_about)
         menubar.add_cascade(label="帮助", menu=help_menu)
         self.configure(menu=menubar)
         self._menubar = menubar
         self._advanced_menu = advanced
+        self._tools_menu = tools_menu
     def _build_header(self) -> None:
         bar = ttk.Frame(self, padding=(16, 12, 16, 8))
         bar.pack(fill="x")
@@ -567,6 +575,18 @@ class GhxApp(tk.Tk):
         dialogs.open_projects(self)
     def _open_tools(self) -> None:
         dialogs.open_tools(self)
+    def _open_download_accelerator(self) -> None:
+        try:
+            from gda.gui import open_download_accelerator
+
+            open_download_accelerator(self)
+        except Exception as exc:
+            logfile.exception("打开下载加速失败", exc, category="GDA")
+            self._alert(
+                messagebox.showerror,
+                "下载加速",
+                f"打开 GDA 下载加速失败：{exc}",
+            )
     def _open_settings(self) -> None:
         dialogs.open_settings(self)
     def _open_status(self) -> None:
@@ -628,7 +648,9 @@ class GhxApp(tk.Tk):
         messagebox.showinfo(
             "关于",
             f"{APP_TITLE} {APP_VERSION}\n"
-            f"GitHub 访问加速工具，完全在本机工作。\n\n{REPO_URL}",
+            "GitHub 访问加速工具，完全在本机工作。\n"
+            "内置 GDA 下载加速：菜单「工具 → 下载加速…」。\n\n"
+            f"{REPO_URL}",
             parent=self,
         )
     def _auto_accelerate(self) -> None:

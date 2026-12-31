@@ -4,6 +4,8 @@ GHX 是一个在 Windows 本机运行的 GitHub 访问加速工具，带图形�
 
 它适合经常访问 GitHub 网页、API、raw 文件、Release 下载、容器镜像仓库以及 GitHub Copilot 的用户。工具在停止加速或退出时会尽量把改动过的系统设置恢复原状，也支持在上次异常退出后于下次启动时自动修复残留设置。
 
+仓库内还包含子项目 **GDA**（`gda/`，GitHub Download Accelerator）：负责 GitHub Releases 解析、Release 资产包、分支源码 Zip、Raw 原始文件和 Git 仓库克隆的优选下载，采用多线程分片、镜像测速优选、优选 IP 直连与自动换线最大化下载速度。GDA 与 GHX 共用同一代码仓库和版本号（`config.VERSION`），既内嵌为 GHX 菜单栏「工具 → 下载加速…」窗口，也可作为独立程序运行和打包。
+
 ## 工作原理
 
 整体流程可以概括为以下几步：
@@ -53,7 +55,7 @@ GHX 是一个在 Windows 本机运行的 GitHub 访问加速工具，带图形�
 ## 运行环境
 
 - 操作系统：Windows（hosts 接管、DNS 接管、系统代理、托盘、开机自启等功能均依赖 Windows，其他系统上核心代理逻辑可运行但多数接管功能不可用）。
-- Python 版本：3.10 及以上，使用标准库，其中界面依赖 tkinter（Windows 官方安装包默认自带）。
+- Python 版本：兼容 Python 3.8.10 及以上版本，使用标准库，其中界面依赖 tkinter（Windows 官方安装包默认自带）。
 - OpenSSL：用于生成本机根证书和域名证书。程序会自动在程序目录、PATH 以及 Git for Windows 的安装目录中查找 openssl.exe，因此安装了 Git for Windows 的机器通常无需额外配置。
 - 其他系统工具：修改网卡 DNS 依赖 PowerShell，安装根证书依赖系统自带的 certutil，git 相关设置依赖 git 命令，均为 Windows 常见组件。
 
@@ -73,7 +75,10 @@ GHX 是一个在 Windows 本机运行的 GitHub 访问加速工具，带图形�
 
 - 文件：打开日志、打开配置目录、退出。
 - 高级：加速项目、加速设置、运行状态、证书与 Hosts 工具、开机自启开关、恢复默认设置。
+- 工具：下载加速…（打开 GDA 下载加速窗口）。
 - 帮助：关于，显示版本号、工具说明和项目地址。
+
+「下载加速…」打开的是非模态工具窗口，同一时间只保留一个实例。关闭窗口只是把它收起，进行中的下载和克隆任务会在后台继续，再次点击「工具 → 下载加速…」可回到窗口；退出 GHX 时会保存未完成任务的断点信息以便下次续传。若 GHX 加速正在运行，窗口内还可勾选「使用 GHX 本机加速代理」，直接借用 GHX 已选好的线路。
 
 “加速项目”窗口按分组列出所有加速域名，可查看每个域名的端口和连接策略，并启用或停用单个域名、全部启用或全部停用。改动写入 projects.json，在下次启动加速时生效。
 
@@ -114,6 +119,7 @@ GHX 是一个在 Windows 本机运行的 GitHub 访问加速工具，带图形�
 | 文件或目录 | 用途 |
 | --- | --- |
 | settings.json | 加速设置 |
+| gda_settings.json | GDA 下载加速设置（线程数、分片大小、镜像列表、代理、Token 等） |
 | projects.json | 加速项目分组与域名规则 |
 | domains.json | 用户自定义的域名 IP 补充和策略覆盖，可选 |
 | endpoints.json | 域名可用线路缓存 |
@@ -145,15 +151,49 @@ GHX 是一个在 Windows 本机运行的 GitHub 访问加速工具，带图形�
 | tray.py | 系统托盘图标、菜单和窗口置顶辅助 |
 | ui_theme.py | 浅色与深色主题配色、字体、尺寸格式化和高分屏适配 |
 | logfile.py | 日志写入与轮转 |
-| ghx.spec | PyInstaller 打包配置 |
+| ghx.spec | PyInstaller 打包配置（同时收集内嵌的 GDA 模块） |
+| gda/ | GDA 下载加速子项目包，可独立运行/打包，也可内嵌进 GHX |
+
+## 下载加速（GDA 子项目）
+
+`gda/` 子项目提供以下能力：
+
+- **Releases 解析**：粘贴 `owner/repo`、Release 页面链接或资产直链即可拉取版本列表与资产清单（文件名、大小、类型、下载量、SHA-256 是否可用），支持选择单个、多个或全部资产下载，也可一键下载对应标签的源码 Zip 或克隆该版本。配置 GitHub Token 可突破未认证每小时 60 次的 API 限额。
+- **分支源码 Zip 与 Raw**：自动把 `github.com/.../blob/...` 转成 `raw.githubusercontent.com` 原始地址；对分支/标签/Commit 通过 codeload 原始地址下载源码 Zip；输入 `owner/repo` 加分支即可下载源码包，也可拉取分支和标签列表。
+- **Git 仓库克隆优选**：调用本机 git 执行克隆，自动在加速镜像与 GitHub 直连之间构建候选并依次回退；支持指定分支/标签、浅克隆（`--depth 1`）、拉取子模块（子模块地址通过 `url.<base>.insteadOf` 自动走同一镜像），实时解析 `git --progress` 进度并在某条线路长时间无进展时自动换线。
+- **多线程分片与断点续传**：当服务端支持 HTTP Range 且文件不小于 2MB 时按多线程并发下载分片（小于 2MB 的小文件直接单流下载以减少握手与调度开销），空闲线程会从进行中的分片窃取后半段（动态分块拆分），避免最后一个慢块拖住整个任务；`.part` 临时文件配合原子写入的元数据文件记录每个分片的已写字节位置，暂停/继续、取消后重试以及关闭程序后重开都能从已下载位置续传（校验 URL、文件大小和 ETag）。服务端不支持 Range 时自动回退为单流下载。
+- **多线路优选与故障切换**：综合直连优选 IP（复用 `config.hint_ips` 与 `dnsclient` 的 DoH/UDP 解析，绕过 DNS 污染与本地 hosts 回环）、公共 GitHub 加速镜像与 HTTP 代理，并发测速按首字节延迟和实测吞吐排序，正式下载前多线路并发竞速探测元数据（谁先返回合法文件就用谁）；下载中某个分片失败、超时或持续低速（慢线）都会自动冷却该线路并切换其他线路重试。镜像列表、线程数、分片大小、超时和重试等均可配置。
+- **完整性校验与文件安全**：优先使用 GitHub 302 跳转响应头里的 `Content-Disposition` 还原真实文件名；当 Release 资产带有官方 `sha256` digest 时自动做 SHA-256 校验，不匹配则判定失败并清理临时文件。非 GitHub 直链不会转发给 GitHub 镜像站。
+
+### 内嵌使用
+
+在 GHX 主窗口菜单栏选择「工具 → 下载加速…」即可。GDA 与 GHX 共用配置目录（默认程序所在目录，或 `GHX_HOME` 指定目录），GDA 的独立配置保存在该目录下的 `gda_settings.json`。
+
+### 独立运行与打包
+
+独立运行（在仓库根目录执行）：
+
+- `python -m gda`（或 `python gda/main.py`）：启动独立图形界面，标题与关于信息使用与 GHX 相同的版本号 `config.VERSION`。
+- `python -m gda --selftest`：界面自检，创建主窗口约 1.5 秒后自动关闭并输出 `GDA GUI SELFTEST OK`。
+- `python -m gda --version`：输出版本号。
+- `python -m gda --url <下载地址或 owner/repo> [--out 目录] [--threads 线程数] [--ref 分支]`：无界面命令行下载（输入纯仓库地址时默认下载 main 或 `--ref` 指定的源码 Zip）。
+
+独立打包使用 PyInstaller 配置 `gda/gda.spec`：
+
+- 直接打包：`python -m PyInstaller --noconfirm --clean gda/gda.spec`，产物在 `dist/gda/gda.exe`。
+- 一键打包并生成压缩包：`python gda/build.py`，会同时生成 `dist/gda/gda.exe` 目录包与 `dist/gda-v<版本>.zip`（压缩包布局与 `ghx-v<版本>.zip` 一致，内含 `gda.exe` 与 `_internal/`）。
+
+GDA 下载文件不需要修改系统 hosts 或证书，因此独立程序默认**不需要管理员权限**（`uac_admin=False`），复用 `ghx.ico` 图标、`ui_theme` 主题和 `dnsclient` DNS 客户端。打包后的 `gda.exe` 同样支持上述 `--selftest`、`--version` 和 `--url` 参数。
 
 ## 打包
 
-项目附带 PyInstaller 配置文件 ghx.spec，打包时会一并收集三个图标文件以及 OpenSSL 可执行文件、相关 DLL 和配置文件，并设置以管理员权限启动。打包环境中需要能找到 openssl.exe 及其 libcrypto、libssl 动态库，通常安装 Git for Windows 即可；也可以用环境变量 GHX_OPENSSL 指定 openssl.exe 的完整路径。
+主程序使用 PyInstaller 配置文件 ghx.spec，打包时会收集内嵌的 GDA 模块、三个图标文件以及 OpenSSL 可执行文件、相关 DLL 和配置文件，并设置以管理员权限启动。打包环境中需要能找到 openssl.exe 及其 libcrypto、libssl 动态库，通常安装 Git for Windows 即可；也可以用环境变量 GHX_OPENSSL 指定 openssl.exe 的完整路径。
+
+GDA 独立打包使用 `gda/gda.spec`，不会把 OpenSSL 与证书逻辑打包进去，体积更小、启动无需提权；具体见上文「下载加速（GDA 子项目）」。
 
 ## 测试
 
-tests 目录包含基于标准库 unittest 的单元测试，覆盖配置与域名匹配、设置读写、项目分组、证书服务、DNS 客户端与拦截服务、解析器、服务端请求处理与转发流程、系统设置操作、日志、用量存储以及若干优化逻辑。部分涉及证书的测试需要本机存在可用的 OpenSSL，找不到时会自动跳过。
+tests 目录包含基于标准库 unittest 的单元测试，覆盖配置与域名匹配、设置读写、项目分组、证书服务、DNS 客户端与拦截服务、解析器、服务端请求处理与转发流程、系统设置操作、日志、用量存储以及若干优化逻辑。部分涉及证书的测试需要本机存在可用的 OpenSSL，找不到时会自动跳过。GDA 相关测试位于 `tests/test_gda.py`、`tests/test_gda_downloader.py`（内置本地 HTTP 分片服务，覆盖多线程分片、断点续传、暂停恢复、SHA-256 校验、故障换线与单流回退）和 `tests/test_gda_embed.py`（验证 GHX「工具 → 下载加速…」菜单与单例窗口）。
 
 在项目根目录运行 `python -m unittest discover -s tests` 可以执行全部测试，也可以单独运行某个测试文件。
 

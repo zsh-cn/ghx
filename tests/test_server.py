@@ -1258,11 +1258,9 @@ class _DialFallbackTest(unittest.IsolatedAsyncioTestCase):
                     raise asyncio.TimeoutError()
 
         from unittest import mock
-        with (
-            mock.patch("asyncio.open_connection", new=fake_open),
-            mock.patch.object(server, "TlsStream", FakeTls),
-            mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)),
-        ):
+        with mock.patch("asyncio.open_connection", new=fake_open), \
+                mock.patch.object(server, "TlsStream", FakeTls), \
+                mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)):
             conn = await proxy._dial(host, "185.199.108.133", 443, True, proxy.domain_set.config_or_default(host))
 
         self.assertIsNotNone(conn)
@@ -1388,12 +1386,10 @@ class _RaceOverflowTest(unittest.IsolatedAsyncioTestCase):
         async def fake_open(*_a, **_k):
             return object(), W()
 
-        with (
-            mock.patch("asyncio.open_connection", new=fake_open),
-            mock.patch.object(server, "TlsStream", FakeTls),
-            mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)),
-            mock.patch.object(GhxServer, "_note_success", lambda *_a, **_k: None),
-        ):
+        with mock.patch("asyncio.open_connection", new=fake_open), \
+                mock.patch.object(server, "TlsStream", FakeTls), \
+                mock.patch.object(GhxServer, "_verify_peer", staticmethod(lambda *_a: None)), \
+                mock.patch.object(GhxServer, "_note_success", lambda *_a, **_k: None):
             conn = await proxy._dial(host, "2606:50c0:8001::154", 443, True, config.DomainConfig(tls_sni=False))
         self.assertIsNotNone(conn)
         self.assertEqual(seen_sni, [host])
