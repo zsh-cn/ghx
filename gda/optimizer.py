@@ -59,7 +59,6 @@ def is_usable_public_ip(ip: str) -> bool:
     return True
 
 class IpSelector:
-    """复用主项目的 config.hint_ips 与 dnsclient（DoH/UDP），为域名挑选低延迟优选 IP。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -181,7 +180,6 @@ def build_candidates(
     ip_map: dict[str, str] | None = None,
     include_mirrors: bool | None = None,
 ) -> list[Candidate]:
-    """为下载 URL 构建直连 / 优选 IP / 镜像 / 代理候选线路。"""
     settings = settings.clean()
     candidates: list[Candidate] = []
     gh_related = parser.is_github_related_url(url)
@@ -303,7 +301,6 @@ def probe_candidate(
             resp.close()
 
 class LineOptimizer:
-    """按 URL 缓存测速结果，对候选线路并发测速并排序。"""
 
     def __init__(self, ttl: float = 120.0):
         self.ttl = ttl

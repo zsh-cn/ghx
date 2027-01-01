@@ -100,14 +100,6 @@ def _segs_snapshot(segments: list[Segment]) -> list[Segment]:
     return [Segment(s.start, s.end, s.pos, False) for s in segments]
 
 class DownloadTask:
-    """单个文件的多线程分片下载任务。
-
-    特性：
-    - 分片 Range 并发下载，未认领分片领完后自动从剩余最多的活跃分片窃取后半段，消除尾块拖慢；
-    - .part 预分配 + 原子元数据 sidecar，支持暂停/继续与跨进程断点续传（校验 URL/大小/ETag）；
-    - 线路测速排名 + 分片级自动换线重试，连接池复用减少重复握手；
-    - 若 GitHub API 提供 sha256 digest 则自动校验完整性。
-    """
 
     _id_lock = threading.Lock()
     _next_id = 1
@@ -166,6 +158,7 @@ class DownloadTask:
         self.segments: list[Segment] = []
         self._fatal_error: str | None = None
         self._last_meta: _Meta | None = None
+        self._retry_token = 0
 
         self.part_path = Path(str(self.dest_path) + ".part")
         self.meta_path = Path(str(self.part_path) + ".json")
@@ -213,6 +206,7 @@ class DownloadTask:
         self._notify()
 
     def cancel(self) -> None:
+        self._retry_token += 1
         if self.stats.state in ("completed", "error", "cancelled"):
             return
         self._cancel.set()
@@ -229,8 +223,28 @@ class DownloadTask:
     def retry(self) -> None:
         if self.stats.state not in ("error", "cancelled"):
             return
-        if self.stats.state == "cancelled":
-            self._pause_req.clear()
+        old_thread = self._thread
+        self._retry_token += 1
+        token = self._retry_token
+        self._cancel.set()
+        self._pause_req.clear()
+        with self._resume_cond:
+            self._resume_cond.notify_all()
+        if old_thread is not None and old_thread.is_alive():
+            self.stats.state = "pending"
+            self.stats.message = "正在准备重试…"
+            self.stats.speed = 0.0
+            self._notify()
+
+            def _restart() -> None:
+                old_thread.join(timeout=15.0)
+                if self._retry_token != token or self.stats.state not in ("pending", "cancelled", "error"):
+                    return
+                self.start()
+
+            threading.Thread(target=_restart, name=f"gda-retry-{self.id}", daemon=True).start()
+            return
+        self._pause_req.clear()
         self.start()
 
     def wait(self, timeout: float | None = None) -> None:
@@ -295,7 +309,6 @@ class DownloadTask:
         self._notify()
 
     def _wait_if_paused(self) -> bool:
-        """若处于暂停请求中则阻塞等待恢复；返回 True 表示已取消。"""
         if not self._pause_req.is_set():
             return self._cancel.is_set()
         self._save_meta_safe()
@@ -513,7 +526,6 @@ class DownloadTask:
             self._cand_fail_until[cand.label] = time.monotonic() + cooldown
 
     def _next_candidate(self, candidates: list[Candidate]) -> Candidate:
-        """环形游标轮询健康线路（跳过冷却中的坏线），游标始终按原列表长度取模。"""
         now = time.monotonic()
         with self._seg_lock:
             n = len(candidates)

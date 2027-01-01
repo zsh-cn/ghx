@@ -52,7 +52,6 @@ def git_available() -> bool:
     return find_git() is not None
 
 def parse_git_progress(text: str) -> dict | None:
-    """从一行 git --progress 文本提取进度信息，非进度行返回 None。"""
     match = PROGRESS_RE.search(text)
     if not match:
         return None
@@ -67,7 +66,6 @@ def parse_git_progress(text: str) -> dict | None:
     }
 
 def mirror_insteadof(mirror: str) -> str | None:
-    """返回 url.<base>.insteadOf 的 base，用于让子模块也走同一镜像。{url} 模板不支持简单前缀映射。"""
     if "{url}" in mirror:
         return None
     return mirror.rstrip("/") + "/"
@@ -143,7 +141,6 @@ def _terminate_process(proc: subprocess.Popen) -> None:
         proc.terminate()
 
 class GitCloneTask:
-    """优选 Git 克隆任务：多镜像候选自动切换，实时解析 git 进度，可选浅克隆与子模块镜像。"""
 
     _id_lock = threading.Lock()
     _next_id = 1
@@ -187,6 +184,7 @@ class GitCloneTask:
         self._proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._retry_token = 0
 
     def start(self) -> None:
         with self._proc_lock:
@@ -210,14 +208,38 @@ class GitCloneTask:
     def retry(self) -> None:
         if self.stats.state not in ("error", "cancelled"):
             return
+        old_thread = self._thread
+        self._retry_token += 1
+        token = self._retry_token
+        self._cancel.set()
+        if old_thread is not None and old_thread.is_alive():
+            self.stats.state = "pending"
+            self.stats.message = "正在准备重新克隆…"
+            self.stats.speed = 0.0
+            self._notify()
+
+            def _restart() -> None:
+                old_thread.join(timeout=15.0)
+                if self._retry_token != token or self.stats.state not in ("pending", "cancelled", "error"):
+                    return
+                self._prepare_retry_dirs()
+                self.start()
+
+            threading.Thread(target=_restart, name=f"gda-git-retry-{self.id}", daemon=True).start()
+            return
+        self._prepare_retry_dirs()
+        self.start()
+
+    def _prepare_retry_dirs(self) -> None:
         self.target_dir = unique_dir_path(self.dest_dir, self.target_dir.name)
         self.staging_dir = Path(
             str(self.target_dir) + f".gda-tmp-{os.getpid()}-{self.id}"
         )
         self.stats.path = str(self.target_dir)
-        self.start()
+        self.stats.filename = self.target_dir.name
 
     def cancel(self) -> None:
+        self._retry_token += 1
         if self.stats.state == "completed":
             return
         self._cancel.set()

@@ -1,12 +1,3 @@
-"""一键打包 GDA 独立程序并生成发行压缩包。
-
-用法（在项目根目录执行，或 `python gda/build.py`）：
-    py -3.14 gda/build.py
-
-产物：
-    dist/gda/gda.exe（onedir 目录包）
-    dist/gda-v<版本>.zip（与 dist/ghx-v<版本>.zip 同风格）
-"""
 from __future__ import annotations
 
 import subprocess

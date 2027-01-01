@@ -434,7 +434,7 @@ class GhxApp(tk.Tk):
     def _build_header(self) -> None:
         bar = ttk.Frame(self, padding=(16, 12, 16, 8))
         bar.pack(fill="x")
-        ttk.Label(bar, text="GitHub 加速器", style="Title.TLabel").pack(side="left")
+        ttk.Label(bar, text="GitHub 加速工具", style="Title.TLabel").pack(side="left")
     def _build_banner(self) -> None:
         bg, fg, border = self._palette["notice"]["warn"]
         self._banner = tk.Frame(
@@ -663,6 +663,10 @@ class GhxApp(tk.Tk):
         dialog.resizable(False, False)
         dialog.transient(self)
         dialog.grab_set()
+        path = icon_file("idle")
+        with contextlib.suppress(tk.TclError):
+            dialog.iconbitmap(path)
+        set_window_icon(dialog, path)
         return dialog
     def _place_dialog(
         self, dialog: tk.Toplevel, width: int, height: int,

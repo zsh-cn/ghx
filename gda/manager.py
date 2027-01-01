@@ -13,7 +13,6 @@ from .settings import GdaSettings
 Listener = Callable[[], None]
 
 class DownloadManager:
-    """统一管理文件下载与 Git 克隆任务，供 GUI 与 CLI 使用；窗口关闭后任务仍可在后台继续。"""
 
     def __init__(self, settings: GdaSettings | None = None):
         self.settings = settings or GdaSettings().clean()

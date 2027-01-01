@@ -1,11 +1,3 @@
-"""GDA 独立程序入口。
-
-支持：
-  python -m gda                      启动图形界面
-  python -m gda --selftest           界面自检（创建主窗口后约 1.5 秒自动关闭）
-  python -m gda --version            输出版本号（与 GHX 的 config.VERSION 一致）
-  python -m gda --url <链接> [--out 目录] [--threads N]   无界面命令行下载
-"""
 from __future__ import annotations
 
 import sys

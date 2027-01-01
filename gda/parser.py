@@ -118,10 +118,6 @@ def _ensure_scheme(text: str) -> str:
     return value
 
 def parse_input(text: str, *, ref: str | None = None, kind_hint: str | None = None) -> ParsedInput:
-    """解析用户粘贴或输入的 GitHub 地址、owner/repo 简写或原始链接。
-
-    kind_hint 可强制把 owner/repo 解析为 source_zip 或 git。
-    """
     raw = (text or "").strip()
     if not raw:
         raise ValueError("请输入 GitHub 仓库、Release、Raw 文件或 Git 地址。")

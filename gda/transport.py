@@ -54,7 +54,6 @@ class _PooledItem:
         self.used_at = time.monotonic()
 
 class ConnectionPool:
-    """轻量线程安全 HTTP/HTTPS 连接池，按目标与代理隔离，空闲自动过期。"""
 
     def __init__(self, ttl: float = 60.0, max_idle_per_key: int = 32, max_total: int = 256):
         self.ttl = ttl
@@ -167,7 +166,6 @@ class HttpResponse:
         return data
 
     def read1(self, amt: int = 65536) -> bytes:
-        """最多一次底层 socket 读取即返回，避免慢速连接攒满 amt 才返回导致无法中断。"""
         try:
             data = self._resp.read1(amt)
         except AttributeError:
@@ -208,7 +206,6 @@ class HttpResponse:
             self._pool.discard(self._conn)
 
     def abort(self) -> None:
-        """立即中断阻塞中的读写（用于取消/暂停），不归还连接到池。"""
         self._aborted = True
         sock = getattr(self._conn, "sock", None)
         if sock is not None:
@@ -340,10 +337,6 @@ def request(
     context: ssl.SSLContext | None = None,
     ip_map: dict[str, str] | None = None,
 ) -> HttpResponse:
-    """打开 URL 并跟随重定向，返回可流式读取的 HttpResponse。
-
-    对 401/403/404/416 等非 2xx 状态也直接返回响应，由调用方决定换线或报错。
-    """
     active_pool = pool if pool is not None else NO_POOL
     ssl_ctx = context or SSL_CONTEXT
     current_url = url

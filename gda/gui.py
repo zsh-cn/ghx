@@ -41,7 +41,6 @@ def resource_icon() -> str:
     return str(ico) if ico.is_file() else ""
 
 def ghx_local_proxy(app) -> str | None:
-    """若 GHX 加速引擎正在运行，返回其本机 HTTP 正向代理地址。"""
     if app is None:
         return None
     engine = getattr(app, "engine", None)
@@ -55,7 +54,6 @@ def ghx_local_proxy(app) -> str | None:
     return None
 
 class GdaWindow:
-    """GDA 主界面。embedded=True 时作为 GHX 的非模态工具窗口；否则作为独立主窗口。"""
 
     def __init__(
         self,
@@ -72,7 +70,7 @@ class GdaWindow:
         self._closing = False
 
         self.win = tk.Tk() if standalone else tk.Toplevel(master)
-        self.win.title(f"GDA — GitHub 下载加速 v{config.VERSION}")
+        self.win.title("GDA")
         self.win.minsize(920, 760)
         with contextlib.suppress(Exception):
             self.win.iconbitmap(resource_icon())
@@ -140,7 +138,7 @@ class GdaWindow:
         top = ttk.Frame(win, padding=(14, 10, 14, 6))
         top.pack(fill="x")
         self._title_label = ttk.Label(
-            top, text=f"GDA 下载加速  v{config.VERSION}", style="GdaTitle.TLabel"
+            top, text="GitHub 下载加速工具", style="GdaTitle.TLabel"
         )
         self._title_label.pack(side="left")
         ttk.Button(top, text="设置", command=self._open_settings).pack(side="right", padx=(6, 0))
@@ -198,7 +196,6 @@ class GdaWindow:
         sb.pack(side="right", fill="y")
         self.task_tree = tree
         tree.bind("<<TreeviewSelect>>", self._on_task_select)
-        tree.bind("<Double-1>", self._on_task_double_click)
         tree.bind("<Button-3>", self._on_task_right_click)
 
         progress_row = ttk.Frame(win, padding=(14, 0, 14, 4))
@@ -399,16 +396,20 @@ class GdaWindow:
         if self._closing:
             return
         try:
+            dirty = False
             for _ in range(200):
                 try:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
                 if isinstance(item, tuple) and len(item) == 2 and item[0] == "refresh_tasks":
+                    dirty = True
                     continue
                 elif callable(item):
                     item()
-            self._tick_tasks()
+                    dirty = True
+            if dirty:
+                self._tick_tasks()
             if not self._closing and self.win.winfo_exists():
                 self.win.after(200, self._poll_queue)
         except tk.TclError:
@@ -777,6 +778,8 @@ class GdaWindow:
         if self._closing:
             return
         tree = self.task_tree
+        prev_selection = tuple(tree.selection())
+        prev_focus = tree.focus()
         tasks = self.manager.tasks()
         alive_ids = {t.id for t in tasks}
         for iid in list(tree.get_children()):
@@ -814,25 +817,33 @@ class GdaWindow:
             state_text = labels.get(snap.state, snap.state)
             if snap.state == "running" and snap.threads_active > 0 and not is_clone:
                 state_text = f"{snap.threads_active} 线程"
-            key = (state_text, progress_text, size_text, speed_text, snap.line_label)
+            values = (
+                snap.filename or task.title,
+                "克隆" if is_clone else "文件",
+                progress_text,
+                size_text,
+                speed_text,
+                snap.line_label or "—",
+                state_text,
+            )
+            key = values
             iid = f"t{task.id}"
             if iid not in self._task_rows or force:
                 if tree.exists(iid):
-                    tree.delete(iid)
-                tree.insert(
-                    "",
-                    "end",
-                    iid=iid,
-                    values=(snap.filename or task.title, "克隆" if is_clone else "文件", progress_text, size_text, speed_text, snap.line_label or "—", state_text),
-                )
+                    tree.item(iid, values=values)
+                else:
+                    tree.insert("", "end", iid=iid, values=values)
                 self._task_rows[task.id] = iid
                 self._row_states[task.id] = key
             elif self._row_states.get(task.id) != key:
-                tree.item(
-                    iid,
-                    values=(snap.filename or task.title, "克隆" if is_clone else "文件", progress_text, size_text, speed_text, snap.line_label or "—", state_text),
-                )
+                tree.item(iid, values=values)
                 self._row_states[task.id] = key
+
+        keep_selection = tuple(iid for iid in prev_selection if tree.exists(iid))
+        if keep_selection and tuple(tree.selection()) != keep_selection:
+            tree.selection_set(keep_selection)
+        if prev_focus and tree.exists(prev_focus) and tree.focus() != prev_focus:
+            tree.focus(prev_focus)
 
         selected = self._find_selected_task()
         if selected is not None:
@@ -847,56 +858,84 @@ class GdaWindow:
         )
 
     def _find_selected_task(self):
-        selection = self.task_tree.selection()
-        if not selection:
-            return None
-        iid = selection[0]
-        for task in self.manager.tasks():
-            if f"t{task.id}" == iid:
-                return task
+        tasks = self.manager.tasks()
+        try:
+            selection = self.task_tree.selection()
+        except tk.TclError:
+            selection = ()
+        if selection:
+            iid = selection[0]
+            for task in tasks:
+                if f"t{task.id}" == iid:
+                    self._selected_task_id = task.id
+                    return task
+        if self._selected_task_id is not None:
+            for task in tasks:
+                if task.id == self._selected_task_id:
+                    iid = f"t{task.id}"
+                    with contextlib.suppress(tk.TclError):
+                        if self.task_tree.exists(iid) and tuple(self.task_tree.selection()) != (iid,):
+                            self.task_tree.selection_set(iid)
+                    return task
         return None
 
     def _on_task_select(self, _event=None) -> None:
-        task = self._find_selected_task()
-        self._selected_task_id = task.id if task is not None else None
-
-    def _on_task_double_click(self, _event=None) -> None:
-        self._task_open_dir()
+        selected_id = None
+        with contextlib.suppress(tk.TclError):
+            selection = self.task_tree.selection()
+            if selection:
+                for task in self.manager.tasks():
+                    if f"t{task.id}" == selection[0]:
+                        selected_id = task.id
+                        break
+        self._selected_task_id = selected_id
 
     def _on_task_right_click(self, event) -> None:
         iid = self.task_tree.identify_row(event.y)
         if iid:
             self.task_tree.selection_set(iid)
+            self.task_tree.focus(iid)
+            self._on_task_select()
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
 
     def _task_pause(self):
         task = self._find_selected_task()
         if task is not None:
-            task.pause()
+            if task.kind == "clone":
+                self.detail_var.set("Git 克隆任务不支持暂停，可使用「取消」停止后重新克隆。")
+            else:
+                task.pause()
+            self._refresh_task_tree()
 
     def _task_resume(self):
         task = self._find_selected_task()
-        if task:
-            task.resume()
+        if task is not None:
+            if task.kind == "clone":
+                self.detail_var.set("Git 克隆任务不支持继续，失败或取消后请点击「重试」。")
+            else:
+                task.resume()
+            self._refresh_task_tree()
 
     def _task_toggle_pause(self):
         task = self._find_selected_task()
         if task is None:
             return
         if task.stats.state == "paused":
-            task.resume()
+            self._task_resume()
         else:
-            task.pause()
+            self._task_pause()
 
     def _task_retry(self):
         task = self._find_selected_task()
-        if task:
+        if task is not None:
             task.retry()
+            self._refresh_task_tree()
 
     def _task_cancel(self):
         task = self._find_selected_task()
         if task and messagebox.askokcancel("取消任务", "确定取消选中的任务？已下载的分片会保留用于断点续传。", parent=self.win):
             task.cancel()
+            self._refresh_task_tree()
 
     def _task_open_dir(self):
         task = self._find_selected_task()
@@ -913,7 +952,7 @@ class GdaWindow:
 
     def _open_settings(self) -> None:
         dlg = tk.Toplevel(self.win)
-        dlg.title("GDA 下载加速设置")
+        dlg.title("设置")
         dlg.transient(self.win)
         dlg.grab_set()
         dlg.resizable(True, True)
@@ -1117,7 +1156,6 @@ class GdaWindow:
             self.win.focus_force()
 
 def open_download_accelerator(app) -> GdaWindow:
-    """作为 GHX 菜单栏「工具 → 下载加速…」入口打开（单例非模态窗口，任务随窗口隐藏继续在后台跑）。"""
     existing = getattr(app, "_gda_window", None)
     if existing is not None and not existing._closing:
         with contextlib.suppress(tk.TclError):
@@ -1138,7 +1176,6 @@ def open_download_accelerator(app) -> GdaWindow:
     return win
 
 def close_embedded(app) -> None:
-    """在 GHX 主程序退出时调用：保存进行中的任务断点并销毁窗口。"""
     win = getattr(app, "_gda_window", None)
     app._gda_window = None
     if win is not None and not win._closing:
@@ -1151,7 +1188,6 @@ def close_embedded(app) -> None:
             manager.cancel_all()
 
 def run_gui(selftest: bool = False) -> int:
-    """启动 GDA 独立图形界面。"""
     enable_dpi_awareness()
     settings = load_settings()
     manager = DownloadManager(settings)

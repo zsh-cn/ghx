@@ -12,12 +12,8 @@ from urllib.parse import urlsplit
 import config
 
 DEFAULT_MIRRORS: tuple[str, ...] = (
-    "https://ghfast.top/",
     "https://gh-proxy.com/",
     "https://ghproxy.net/",
-    "https://github.moeyy.xyz/",
-    "https://mirror.ghproxy.com/",
-    "https://ghp.ci/",
 )
 
 def _default_download_dir() -> str:
@@ -126,7 +122,6 @@ class GdaSettings:
         return self
 
     def effective_proxy(self) -> str | None:
-        """返回实际使用的代理 URL；未指定时根据 use_system_proxy 读取系统/环境代理。"""
         if self.proxy and self.proxy.lower() != "auto":
             return self.proxy
         if self.proxy.lower() == "auto" or self.use_system_proxy:
