@@ -128,11 +128,15 @@ class HttpResponse:
         url: str,
         pool: ConnectionPool,
         pool_key: tuple,
+        deadline: float | None = None,
     ):
         self._conn = conn
         self._resp = resp
         self._pool = pool
         self._pool_key = pool_key
+        self._deadline = deadline
+        self._read_deadline: float | None = None
+        self._base_timeout = float(getattr(conn, "timeout", 15.0) or 15.0)
         self.url = url
         self.status = resp.status
         self.reason = resp.reason
@@ -157,7 +161,27 @@ class HttpResponse:
     def ok(self) -> bool:
         return 200 <= self.status < 300
 
+    def set_read_deadline(self, deadline: float | None) -> None:
+        self._read_deadline = deadline
+        self._refresh_timeout()
+
+    def _refresh_timeout(self) -> None:
+        now = time.monotonic()
+        limits = [self._base_timeout]
+        for value in (self._deadline, self._read_deadline):
+            if value is not None:
+                remaining = value - now
+                if remaining <= 0:
+                    raise TimeoutError("响应读取超时")
+                limits.append(remaining)
+        timeout = max(0.05, min(limits))
+        self._conn.timeout = timeout
+        sock = getattr(self._conn, "sock", None)
+        if sock is not None:
+            sock.settimeout(timeout)
+
     def read(self, amt: int | None = None) -> bytes:
+        self._refresh_timeout()
         data = self._resp.read(amt)
         if data:
             self._read_bytes += len(data)
@@ -166,6 +190,7 @@ class HttpResponse:
         return data
 
     def read1(self, amt: int = 65536) -> bytes:
+        self._refresh_timeout()
         try:
             data = self._resp.read1(amt)
         except AttributeError:
@@ -249,6 +274,7 @@ def _open_once(
     connect_ip: str | None,
     pool: ConnectionPool,
     context: ssl.SSLContext,
+    deadline: float | None = None,
 ) -> tuple[HttpResponse | None, tuple[str, dict[str, str]] | None]:
     parts = urlsplit(url)
     scheme = (parts.scheme or "https").lower()
@@ -289,24 +315,39 @@ def _open_once(
     else:
         pool_key = (scheme, host, port, conn_ip)
 
+    def _step_timeout() -> float:
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("请求总超时")
+        return max(0.05, min(timeout, remaining))
+
     for attempt in (0, 1):
         conn: http.client.HTTPConnection | None = pool.acquire(pool_key) if use_pool else None
         reused = conn is not None
+        eff_timeout = _step_timeout()
         if conn is None:
             cls = _HTTPSConnection if is_https else _HTTPConnection
             kwargs: dict = {"context": context} if is_https else {}
             conn = cls(
                 conn_host,
                 conn_port,
-                timeout=timeout,
+                timeout=eff_timeout,
                 connect_ip=conn_ip,
                 **kwargs,
             )
             if p_info is not None and is_https:
                 conn.set_tunnel(host, port, headers=tunnel_headers)
+        else:
+            conn.timeout = eff_timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(eff_timeout)
 
         try:
             conn.request(method, req_target, headers=send_headers)
+            if conn.sock is not None:
+                conn.sock.settimeout(_step_timeout())
             resp = conn.getresponse()
             break
         except Exception:
@@ -323,7 +364,7 @@ def _open_once(
         return None, (location, resp_headers)
 
     resp_pool = pool if use_pool else NO_POOL
-    return HttpResponse(conn, resp, url, resp_pool, pool_key), None
+    return HttpResponse(conn, resp, url, resp_pool, pool_key, deadline=deadline), None
 
 def request(
     url: str,
@@ -336,6 +377,7 @@ def request(
     max_redirects: int = 8,
     context: ssl.SSLContext | None = None,
     ip_map: dict[str, str] | None = None,
+    deadline: float | None = None,
 ) -> HttpResponse:
     active_pool = pool if pool is not None else NO_POOL
     ssl_ctx = context or SSL_CONTEXT
@@ -349,13 +391,24 @@ def request(
         base_headers.update(headers)
 
     for _hop in range(max_redirects + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("请求总超时")
         original_host = (urlsplit(url).hostname or "").lower()
         hop_host = (urlsplit(current_url).hostname or "").lower()
-        hop_ip = (ip_map or {}).get(hop_host) or (
-            connect_ip if hop_host == original_host else None
-        )
+        if hop_host == original_host:
+            hop_ip = connect_ip or (ip_map or {}).get(hop_host)
+        else:
+            hop_ip = (ip_map or {}).get(hop_host)
         resp, redirect = _open_once(
-            current_url, method, base_headers, timeout, proxy, hop_ip, active_pool, ssl_ctx
+            current_url,
+            method,
+            base_headers,
+            timeout,
+            proxy,
+            hop_ip,
+            active_pool,
+            ssl_ctx,
+            deadline=deadline,
         )
         if redirect is not None:
             location, resp_headers = redirect

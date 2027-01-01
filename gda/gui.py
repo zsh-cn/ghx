@@ -17,7 +17,6 @@ from ui_theme import NATIVE_THEMES, detect_dark, enable_dpi_awareness, font as u
 from . import REPO_URL, parser
 from .api import GitHubApiError, GitHubClient, Release
 from .manager import DownloadManager
-from .optimizer import LineOptimizer
 from .settings import GdaSettings, load as load_settings
 
 SPEED_TEST_SAMPLE_URL = (
@@ -1071,10 +1070,10 @@ class GdaWindow:
                 return
             running["flag"] = True
             url = url_var.get().strip()
-            status_var.set("正在并发测速，请稍候（约数秒）…")
+            status_var.set("正在并发实测吞吐，请稍候（通常 5–20 秒）…")
             for item in tree.get_children():
                 tree.delete(item)
-            opt = LineOptimizer(ttl=1)
+            opt = self.manager.optimizer
             settings_snapshot = GdaSettings(**{**self.settings.__dict__}).clean()
             proxy = self._effective_proxy_override()
 
@@ -1087,6 +1086,11 @@ class GdaWindow:
 
                 def apply():
                     running["flag"] = False
+                    try:
+                        if not dlg.winfo_exists():
+                            return
+                    except Exception:
+                        return
                     for idx, r in enumerate(results, 1):
                         status = f"可用（预计 {r.score:.1f}s）" if r.ok else f"不可用：{r.error[:50]}"
                         tree.insert(
@@ -1102,7 +1106,14 @@ class GdaWindow:
                             ),
                         )
                     ok_n = sum(1 for r in results if r.ok)
-                    status_var.set(f"测速完成：{ok_n}/{len(results)} 条线路可用，已按综合速度排序并缓存 120 秒。" if not err else err)
+                    cache_note = (
+                        "已按综合速度排序，下载将优先采用"
+                        if ok_n > 0
+                        else "未缓存全灭结果，可稍后重试"
+                    )
+                    status_var.set(
+                        f"测速完成：{ok_n}/{len(results)} 条线路可用，{cache_note}。" if not err else err
+                    )
 
                 self._post(apply)
 

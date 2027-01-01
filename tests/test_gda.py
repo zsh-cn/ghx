@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import config
 from gda import __version__, parser
 from gda.downloader import unique_file_path
 from gda.gitclone import parse_git_progress
-from gda.optimizer import mirror_url
+from gda.optimizer import (
+    Candidate,
+    IpSelector,
+    LineOptimizer,
+    ProbeResult,
+    build_candidates,
+    mirror_url,
+    probe_candidate,
+)
+from gda import transport
 from gda.settings import GdaSettings, clean_mirrors, load
 
 class GdaVersionTests(unittest.TestCase):
@@ -133,6 +144,161 @@ class GitProgressTests(unittest.TestCase):
         info = parse_git_progress("Resolving deltas: 100% (100/100), done.")
         self.assertEqual(info["percent"], 100.0)
         self.assertIsNone(parse_git_progress("Cloning into 'foo'..."))
+
+class _FakeProbeResp:
+    def __init__(self, chunks, headers=None, status=206, content_length=1024 * 1024):
+        self._chunks = list(chunks)
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+        self.status = status
+        self.content_length = content_length
+        self.redirect_headers = []
+        self.url = "https://example.test/file.zip"
+        self.closed = False
+
+    def header(self, name, default=None):
+        return self.headers.get(name.lower(), default)
+
+    def set_read_deadline(self, _deadline):
+        pass
+
+    def read1(self, _size):
+        item = self._chunks.pop(0) if self._chunks else b""
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def close(self):
+        self.closed = True
+
+
+class GdaLineOptimizerTests(unittest.TestCase):
+    def test_connect_ip_overrides_ip_map_and_redirect_uses_host_map(self):
+        first_resp = mock.Mock()
+        second_resp = mock.Mock()
+        calls = []
+
+        def fake_open(url, method, headers, timeout, proxy, hop_ip, pool, ctx, deadline=None):
+            calls.append((url, hop_ip))
+            if len(calls) == 1:
+                return None, ("https://release-assets.githubusercontent.com/a.bin", {})
+            return second_resp, None
+
+        with mock.patch("gda.transport._open_once", side_effect=fake_open):
+            got = transport.request(
+                "https://github.com/a/b/releases/download/v1/a.zip",
+                connect_ip="20.1.2.3",
+                ip_map={
+                    "github.com": "20.9.9.9",
+                    "release-assets.githubusercontent.com": "20.8.8.8",
+                },
+                proxy="",
+            )
+        self.assertIs(got, second_resp)
+        self.assertEqual(calls[0][1], "20.1.2.3")
+        self.assertEqual(calls[1][1], "20.8.8.8")
+
+    def test_probe_keeps_measured_speed_on_partial_read_and_rejects_html(self):
+        cand = Candidate("mirror", "m.example", "https://m.example/https://github.com/a/f.zip", proxy="")
+        partial = _FakeProbeResp(
+            [b"x" * 65536] * 4 + [TimeoutError("connection reset")],
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        with mock.patch("gda.optimizer.transport.request", return_value=partial):
+            result = probe_candidate(cand, timeout=3.0)
+        self.assertTrue(result.ok)
+        self.assertGreater(result.bps, 0)
+        self.assertTrue(partial.closed)
+
+        empty_timeout = _FakeProbeResp([TimeoutError("read timed out")])
+        with mock.patch("gda.optimizer.transport.request", return_value=empty_timeout):
+            failed = probe_candidate(cand, timeout=3.0)
+        self.assertFalse(failed.ok)
+        self.assertEqual(failed.bps, 0.0)
+
+        html = _FakeProbeResp([b"<html>ok</html>"], headers={"Content-Type": "text/html"}, status=200)
+        with mock.patch("gda.optimizer.transport.request", return_value=html):
+            html_result = probe_candidate(cand, timeout=3.0)
+        self.assertFalse(html_result.ok)
+        self.assertIn("网页", html_result.error)
+
+    def test_rank_waits_for_slower_fast_mirror_and_caches_complete_results(self):
+        direct = Candidate("direct", "direct", "https://example.test/d")
+        mirror = Candidate("mirror", "fast-mirror", "https://mirror.test/m")
+        settings = GdaSettings(probe_timeout=3.0, use_system_proxy=False)
+
+        def fake_probe(cand, **_kwargs):
+            if cand.kind == "mirror":
+                time.sleep(2.3)
+                return ProbeResult(cand, True, 1.0, 0.2, 8 * 1024 * 1024, True)
+            time.sleep(0.05)
+            return ProbeResult(cand, True, 10.0, 0.05, 1024 * 1024, True)
+
+        with mock.patch("gda.optimizer.build_candidates", return_value=[direct, mirror]), \
+                mock.patch("gda.optimizer.probe_candidate", side_effect=fake_probe) as mocked:
+            opt = LineOptimizer(ttl=120.0)
+            ranked = opt.rank("https://example.test/d", settings, proxy="", force_probe=True)
+            self.assertEqual(ranked[0].candidate, mirror)
+            self.assertFalse(any(r.error == "本轮测速未返回（保底）" for r in ranked))
+            cached = opt.rank("https://example.test/d", settings, proxy="")
+            self.assertEqual(cached[0].candidate, mirror)
+            self.assertEqual(mocked.call_count, 2)
+
+    def test_rank_does_not_long_cache_all_failed_results(self):
+        direct = Candidate("direct", "direct", "https://example.test/d")
+        settings = GdaSettings(use_system_proxy=False)
+        bad = ProbeResult(direct, False, 1e6, 0.0, 0.0, False, error="timed out")
+        with mock.patch("gda.optimizer.build_candidates", return_value=[direct]), \
+                mock.patch("gda.optimizer.probe_candidate", return_value=bad) as mocked:
+            opt = LineOptimizer(ttl=120.0)
+            opt.rank("https://example.test/d", settings, proxy="", force_probe=True)
+            opt.rank("https://example.test/d", settings, proxy="")
+            self.assertEqual(mocked.call_count, 2)
+
+    def test_probe_selection_reserves_mirrors_and_builds_proxy_mirror_fallback(self):
+        cands = [Candidate("ip", f"ip-{i}", "https://example.test") for i in range(12)]
+        cands += [Candidate("mirror", f"m-{i}", f"https://m{i}.test") for i in range(4)]
+        chosen, extra = LineOptimizer._select_probe_candidates(cands, 8)
+        self.assertEqual(len(chosen), 8)
+        self.assertGreaterEqual(sum(1 for c in chosen if c.kind == "mirror"), 2)
+        self.assertEqual(len(extra), 8)
+
+        mapping = {"github.com": "20.0.0.1"}
+        with mock.patch("gda.optimizer.GLOBAL_IP_SELECTOR.ip_map_for", return_value=mapping), \
+                mock.patch("gda.optimizer.GLOBAL_IP_SELECTOR.rank_ips", return_value=["20.0.0.1", "20.0.0.2", "20.0.0.3"]):
+            built = build_candidates(
+                "https://github.com/a/b/releases/download/v1/a.zip",
+                GdaSettings(proxy="http://127.0.0.1:7890", use_system_proxy=False),
+            )
+        labels = [c.label for c in built]
+        self.assertIn("GitHub 直连", labels)
+        ip_cands = [c for c in built if c.kind == "ip"]
+        self.assertTrue(ip_cands and all(c.connect_ip for c in ip_cands))
+        self.assertTrue(any(c.kind == "mirror" and c.proxy == "" for c in built))
+        self.assertTrue(any(c.kind == "mirror" and c.proxy == "http://127.0.0.1:7890" for c in built))
+
+    def test_ip_selector_bandwidth_first_and_periodic_refresh(self):
+        sel = IpSelector(ttl=5.0, refresh_interval=0.05, auto_refresh=False)
+        self.addCleanup(sel.close)
+        ips = ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
+        lat = {"1.1.1.1": 0.01, "2.2.2.2": 0.20, "3.3.3.3": 0.05}
+        bw = {"1.1.1.1": 1.0, "2.2.2.2": 10.0, "3.3.3.3": 5.0}
+        with mock.patch.object(sel, "resolve", return_value=ips), \
+                mock.patch.object(sel, "tcp_latency", side_effect=lambda ip, _port: lat[ip]), \
+                mock.patch.object(sel, "measure_bandwidth", side_effect=lambda _h, ip, _p: bw[ip]):
+            self.assertEqual(sel.rank_ips("github.com", 3), ["2.2.2.2", "3.3.3.3", "1.1.1.1"])
+            bw["1.1.1.1"] = 20.0
+            self.assertEqual(sel.rank_ips("github.com", 3), ["2.2.2.2", "3.3.3.3", "1.1.1.1"])
+            self.assertEqual(sel.rank_ips("github.com", 3, force_refresh=True), ["1.1.1.1", "2.2.2.2", "3.3.3.3"])
+
+        bg = IpSelector(ttl=5.0, refresh_interval=0.05, auto_refresh=False)
+        self.addCleanup(bg.close)
+        bg._best_cache["github.com"] = (time.monotonic() - 10.0, ["9.9.9.9"])
+        bg._tracked_hosts["github.com"] = time.monotonic()
+        refreshed = []
+        bg.rank_ips = lambda host, limit=4, force_refresh=False: refreshed.append((host, force_refresh))
+        with mock.patch.object(bg._stop_event, "wait", side_effect=[False, True]):
+            bg._refresh_loop()
+        self.assertEqual(refreshed, [("github.com", True)])
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,9 @@ class _QuietServer(http.server.ThreadingHTTPServer):
 class MockFileServer:
     def __init__(self):
         self.requests: list[tuple[str, str]] = []
+        self.max_source_concurrency = 0
+        self.active_sources: dict[str, int] = {}
+        self.source_hits: dict[str, int] = {}
         self.lock = threading.Lock()
         outer = self
 
@@ -88,6 +91,14 @@ class MockFileServer:
                 self.send_header("ETag", '"gda-test-etag-v1"')
                 self.send_header("Content-Type", "application/octet-stream")
                 self.end_headers()
+                tracked_source = path.startswith("/source-") and range_header != "bytes=0-0"
+                if tracked_source:
+                    with outer.lock:
+                        outer.active_sources[path] = outer.active_sources.get(path, 0) + 1
+                        outer.source_hits[path] = outer.source_hits.get(path, 0) + 1
+                        outer.max_source_concurrency = max(
+                            outer.max_source_concurrency, sum(outer.active_sources.values())
+                        )
                 try:
                     view = memoryview(chunk)
                     if path == "/trickle" and (not range_header or range_header != "bytes=0-0"):
@@ -95,6 +106,11 @@ class MockFileServer:
                             self.wfile.write(view[pos : pos + 8192])
                             self.wfile.flush()
                             time.sleep(0.25)
+                    elif path == "/pausable":
+                        for pos in range(0, len(view), 64 * 1024):
+                            self.wfile.write(view[pos : pos + 64 * 1024])
+                            self.wfile.flush()
+                            time.sleep(0.2)
                     else:
                         for pos in range(0, len(view), 256 * 1024):
                             self.wfile.write(view[pos : pos + 256 * 1024])
@@ -102,6 +118,10 @@ class MockFileServer:
                             time.sleep(0.005)
                 except OSError:
                     self.close_connection = True
+                finally:
+                    if tracked_source:
+                        with outer.lock:
+                            outer.active_sources[path] -= 1
 
         self.httpd = _QuietServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -218,14 +238,14 @@ class DownloaderIntegrationTests(unittest.TestCase):
             self.assertEqual(task.dest_path.read_bytes(), PAYLOAD)
 
     def test_pause_resume(self):
-        url = f"{self.server.url_base}/file.bin"
+        url = f"{self.server.url_base}/pausable"
         with TemporaryDirectory() as tmp:
             settings = self.make_settings(threads=6, chunk_mb=1)
-            task1 = DownloadTask(url, tmp, settings=settings)
+            task1 = DownloadTask(url, tmp, filename="file.bin", settings=settings)
             task1.start()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
-                if task1.stats.done >= 256 * 1024:
+                if task1.stats.state == "running" and task1.stats.done >= 256 * 1024:
                     break
                 time.sleep(0.02)
             task1.pause()
@@ -334,6 +354,61 @@ class DownloaderIntegrationTests(unittest.TestCase):
                 self.assertLess(elapsed, 40.0, f"慢线换线耗时过长：{elapsed:.1f}s")
             finally:
                 task.close()
+
+    def test_weighted_selection_and_lane_assignment(self):
+        with TemporaryDirectory() as tmp:
+            task = DownloadTask(
+                f"{self.server.url_base}/file.bin",
+                tmp,
+                settings=self.make_settings(threads=8),
+            )
+            fast = Candidate("mirror", "fast", f"{self.server.url_base}/file.bin")
+            medium = Candidate("direct", "medium", f"{self.server.url_base}/file.bin")
+            slow_range_free = Candidate("mirror", "no-range", f"{self.server.url_base}/file.bin")
+            candidates = [fast, medium, slow_range_free]
+            task._candidate_weights = {fast.label: 3.0, medium.label: 1.0, slow_range_free.label: 10.0}
+            task._candidate_range_ok = {fast.label: True, medium.label: True, slow_range_free.label: False}
+
+            picks = [task._next_candidate(candidates, for_range=True).label for _ in range(24)]
+            self.assertEqual(picks.count(fast.label), 18)
+            self.assertEqual(picks.count(medium.label), 6)
+            self.assertNotIn(slow_range_free.label, picks)
+
+            lanes = task._lane_assignments(candidates, 8, for_range=True)
+            labels = [c.label for c in lanes if c is not None]
+            self.assertEqual(len(labels), 8)
+            self.assertEqual(labels.count(fast.label), 6)
+            self.assertEqual(labels.count(medium.label), 2)
+            self.assertNotEqual(lanes[0].label, lanes[1].label)
+
+            task._mark_candidate_failed(fast, cooldown=30.0)
+            self.assertIs(task._next_candidate(candidates, for_range=True), medium)
+            task._mark_candidate_failed(fast, cooldown=0.0)
+            self.assertIs(task._next_candidate(candidates, fast, for_range=True), fast)
+
+    def test_multi_source_weighted_download_runs_simultaneously(self):
+        with TemporaryDirectory() as tmp:
+            task = DownloadTask(
+                f"{self.server.url_base}/source-a",
+                tmp,
+                settings=self.make_settings(threads=8, chunk_mb=1),
+            )
+            cand_a = Candidate("mirror", "source-a", f"{self.server.url_base}/source-a")
+            cand_b = Candidate("mirror", "source-b", f"{self.server.url_base}/source-b")
+            candidates = [cand_a, cand_b]
+            task._candidates = lambda: candidates
+            task._candidate_weights = {cand_a.label: 2.0, cand_b.label: 1.0}
+            task._candidate_range_ok = {cand_a.label: True, cand_b.label: True}
+            with self.server.lock:
+                self.server.max_source_concurrency = 0
+                self.server.source_hits.clear()
+            self._run_and_wait(task, timeout=40.0)
+            self.assertEqual(task.stats.state, "completed", task.stats.message)
+            self.assertEqual((Path(tmp) / "source-a").read_bytes(), PAYLOAD)
+            with self.server.lock:
+                self.assertGreaterEqual(self.server.max_source_concurrency, 2)
+                self.assertGreater(self.server.source_hits.get("/source-a", 0), 0)
+                self.assertGreater(self.server.source_hits.get("/source-b", 0), 0)
 
     def test_404_reports_error(self):
         with TemporaryDirectory() as tmp:

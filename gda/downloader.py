@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import parser, transport
-from .optimizer import GLOBAL_IP_SELECTOR, Candidate, LineOptimizer
+from .optimizer import Candidate, LineOptimizer
 from .settings import GdaSettings
 
-MIN_STEAL_REMAINING = 2 * 1024 * 1024
-MULTI_MIN_BYTES = 2 * 1024 * 1024
+MIN_STEAL_REMAINING = 512 * 1024
+MAX_WEIGHTED_SOURCES = 8
+MULTI_MIN_BYTES = 512 * 1024
 SPEED_WINDOW = 4.0
 READ_CHUNK = 64 * 1024
 WRITE_FLUSH_BYTES = 64 * 1024
@@ -154,6 +155,9 @@ class DownloadTask:
         self._pool = transport.ConnectionPool(ttl=60.0)
         self._cand_fail_until: dict[str, float] = {}
         self._cand_cursor = 0
+        self._weight_current: dict[str, float] = {}
+        self._candidate_weights: dict[str, float] = {}
+        self._candidate_range_ok: dict[str, bool] = {}
         self._top_probe_bps = 0.0
         self.segments: list[Segment] = []
         self._fatal_error: str | None = None
@@ -323,57 +327,23 @@ class DownloadTask:
         return False
 
     def _candidates(self) -> list[Candidate]:
-        from urllib.parse import urlsplit
-
-        host = (urlsplit(self.url).hostname or "").lower()
-        want_ip = self.settings.use_ip_opt and (
-            host in ("github.com", "raw.githubusercontent.com", "codeload.github.com", "api.github.com")
+        ranked = self.optimizer.rank(
+            self.url,
+            self.settings,
+            proxy=self.proxy,
+            force_probe=False,
+            cancel_event=self._cancel,
+            headers=self.headers,
         )
-        ip_map: dict[str, str] = {}
-        if want_ip:
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
-
-            ex = ThreadPoolExecutor(max_workers=2)
-            try:
-                fut_ip = ex.submit(GLOBAL_IP_SELECTOR.ip_map_for)
-                fut_rank = ex.submit(
-                    self.optimizer.rank,
-                    self.url,
-                    self.settings,
-                    proxy=self.proxy,
-                    force_probe=True,
-                    cancel_event=self._cancel,
-                )
-                try:
-                    ip_map = fut_ip.result(timeout=14.0)
-                except FutTimeout:
-                    ip_map = {}
-                try:
-                    ranked = fut_rank.result(timeout=16.0)
-                except FutTimeout:
-                    ranked = None
-            finally:
-                for fut in (fut_ip, fut_rank):
-                    with contextlib.suppress(Exception):
-                        fut.cancel()
-                ex.shutdown(wait=False)
-            if ranked is None:
-                from .optimizer import build_candidates, ProbeResult
-
-                cands = build_candidates(self.url, self.settings, proxy=self.proxy, ip_map=ip_map)
-                ranked = [ProbeResult(c, False, 1e6, 0.0, 0.0, False, error="测速超时保底") for c in cands]
-            for cand in (r.candidate for r in ranked):
-                if cand.kind == "direct" and ip_map:
-                    cand.ip_map = dict(ip_map)
-        else:
-            ranked = self.optimizer.rank(
-                self.url,
-                self.settings,
-                proxy=self.proxy,
-                force_probe=True,
-                cancel_event=self._cancel,
-            )
-        self._top_probe_bps = max((r.bps for r in ranked[:3] if r.ok), default=0.0)
+        self._top_probe_bps = max((r.bps for r in ranked if r.ok), default=0.0)
+        self._candidate_weights = {
+            r.candidate.label: float(r.bps)
+            for r in ranked
+            if r.ok and r.bps > 0
+        }
+        self._candidate_range_ok = {
+            r.candidate.label: bool(r.supports_range) for r in ranked
+        }
         return [r.candidate for r in ranked]
 
     def _resolve_meta_filename(self, resp: transport.HttpResponse, cand: Candidate) -> str:
@@ -399,6 +369,15 @@ class DownloadTask:
         import queue as _queue
 
         race_pool = candidates[: min(len(candidates), 8)]
+        if len(candidates) > len(race_pool):
+            mirrors = [c for c in candidates if c.kind == "mirror"]
+            for mirror in mirrors[:2]:
+                if mirror not in race_pool:
+                    for idx in range(len(race_pool) - 1, -1, -1):
+                        if race_pool[idx].kind != "mirror":
+                            race_pool[idx] = mirror
+                            break
+        race_deadline = time.monotonic() + self.settings.timeout + 3.0
         results_q: "_queue.Queue[tuple[str, object]]" = _queue.Queue()
         stop_race = threading.Event()
         active: list[transport.HttpResponse] = []
@@ -419,6 +398,7 @@ class DownloadTask:
                     proxy=cand.proxy if cand.proxy is not None else self.proxy,
                     connect_ip=cand.connect_ip,
                     ip_map=cand.ip_map,
+                    deadline=race_deadline,
                 )
                 with active_lock:
                     active.append(resp)
@@ -461,7 +441,7 @@ class DownloadTask:
         for cand in race_pool:
             threading.Thread(target=worker, args=(cand,), daemon=True).start()
 
-        deadline = time.monotonic() + self.settings.timeout + 3.0
+        deadline = race_deadline
         errors: list[str] = []
         winner: tuple[Candidate, _Meta] | None = None
         while len(errors) < len(race_pool):
@@ -525,25 +505,136 @@ class DownloadTask:
         with self._seg_lock:
             self._cand_fail_until[cand.label] = time.monotonic() + cooldown
 
-    def _next_candidate(self, candidates: list[Candidate]) -> Candidate:
-        now = time.monotonic()
+    def _weighted_pool_locked(
+        self,
+        candidates: list[Candidate],
+        *,
+        for_range: bool = False,
+        healthy_only: bool = True,
+        now: float | None = None,
+    ) -> tuple[list[Candidate], bool]:
+        now = time.monotonic() if now is None else now
+        pool = [
+            c
+            for c in candidates
+            if not healthy_only or self._cand_fail_until.get(c.label, 0.0) <= now
+        ]
+        if for_range:
+            ranged = [c for c in pool if self._candidate_range_ok.get(c.label) is not False]
+            if ranged:
+                pool = ranged
+        preferred_pool = [
+            c for c in pool if self._candidate_weights.get(c.label, 0.0) > 0
+        ]
+        if preferred_pool and healthy_only:
+            return preferred_pool, True
+        return pool, False
+
+    def _pool_weight(self, cand: Candidate, *, primary: bool) -> float:
+        if primary:
+            return max(1.0, self._candidate_weights.get(cand.label, 0.0))
+        return 1.0
+
+    def _next_candidate(
+        self,
+        candidates: list[Candidate],
+        preferred: Candidate | None = None,
+        *,
+        for_range: bool = False,
+    ) -> Candidate:
+        if not candidates:
+            raise DownloadError("没有可用的下载线路")
         with self._seg_lock:
-            n = len(candidates)
-            if n == 0:
-                raise DownloadError("没有可用的下载线路")
-            for step in range(n):
-                idx = (self._cand_cursor + step) % n
-                cand = candidates[idx]
-                if self._cand_fail_until.get(cand.label, 0.0) <= now:
-                    self._cand_cursor = (idx + 1) % n
-                    return cand
-            return min(
-                candidates,
-                key=lambda c: self._cand_fail_until.get(c.label, 0.0),
+            now = time.monotonic()
+            pool, primary = self._weighted_pool_locked(
+                candidates, for_range=for_range, healthy_only=True, now=now
             )
+            if preferred is not None and any(c.label == preferred.label for c in pool):
+                self._cand_cursor = candidates.index(preferred)
+                return preferred
+            if not pool:
+                return min(candidates, key=lambda c: self._cand_fail_until.get(c.label, 0.0))
+            if len(pool) == 1:
+                chosen = pool[0]
+            else:
+                weights = [self._pool_weight(c, primary=primary) for c in pool]
+                total = sum(weights)
+                labels = {c.label for c in pool}
+                for key in list(self._weight_current):
+                    if key not in labels:
+                        self._weight_current[key] *= 0.5
+                chosen = pool[0]
+                best_cur = float("-inf")
+                for cand, weight in zip(pool, weights):
+                    cur = self._weight_current.get(cand.label, 0.0) + weight
+                    self._weight_current[cand.label] = cur
+                    if cur > best_cur:
+                        best_cur = cur
+                        chosen = cand
+                self._weight_current[chosen.label] -= total
+            self._cand_cursor = candidates.index(chosen)
+            return chosen
+
+    @staticmethod
+    def _apportion_workers(weights: list[float], total: int) -> list[int]:
+        if total <= 0 or not weights:
+            return []
+        clean = [max(0.0, float(w)) for w in weights]
+        weight_sum = sum(clean)
+        if weight_sum <= 0:
+            clean = [1.0] * len(weights)
+            weight_sum = float(len(weights))
+        raw = [total * w / weight_sum for w in clean]
+        quotas = [int(x) for x in raw]
+        left = total - sum(quotas)
+        order = sorted(range(len(raw)), key=lambda i: (-(raw[i] - quotas[i]), i))
+        for idx in order[:left]:
+            quotas[idx] += 1
+        return quotas
+
+    def _lane_assignments(
+        self,
+        candidates: list[Candidate],
+        workers_count: int,
+        *,
+        for_range: bool = True,
+    ) -> list[Candidate | None]:
+        with self._seg_lock:
+            now = time.monotonic()
+            pool, primary = self._weighted_pool_locked(
+                candidates, for_range=for_range, healthy_only=True, now=now
+            )
+            if not pool:
+                pool, primary = self._weighted_pool_locked(
+                    candidates, for_range=False, healthy_only=True, now=now
+                )
+            if not pool:
+                return [None] * max(1, workers_count)
+            pool = sorted(
+                enumerate(pool),
+                key=lambda item: (-self._pool_weight(item[1], primary=primary), item[0]),
+            )
+            worker_total = max(1, workers_count)
+            lane_limit = min(worker_total, MAX_WEIGHTED_SOURCES, len(pool))
+            selected = [c for _, c in pool[:lane_limit]]
+            weights = [self._pool_weight(c, primary=primary) for c in selected]
+            quotas = self._apportion_workers(weights, worker_total)
+            while any(q == 0 for q in quotas) and len(selected) > 1:
+                kept = [(c, w) for c, w, q in zip(selected, weights, quotas) if q > 0]
+                selected = [c for c, _ in kept]
+                weights = [w for _, w in kept]
+                quotas = self._apportion_workers(weights, worker_total)
+            lanes: list[Candidate | None] = []
+            while len(lanes) < max(1, workers_count) and any(quotas):
+                for idx, quota in enumerate(list(quotas)):
+                    if quota > 0:
+                        lanes.append(selected[idx])
+                        quotas[idx] -= 1
+            return (lanes + [selected[0]] * worker_total)[:worker_total]
 
     def _rotate_candidate(self, candidates: list[Candidate]) -> None:
-        pass
+        with self._seg_lock:
+            self._cand_cursor = 0
 
     def _read_saved_meta(self) -> dict | None:
         try:
@@ -619,7 +710,7 @@ class DownloadTask:
                     return segs
 
         block_bytes = max(1, self.settings.chunk_mb) * 1024 * 1024
-        seg_size = max(256 * 1024, min(block_bytes, meta.size // max(1, self.settings.threads * 2)))
+        seg_size = max(128 * 1024, min(block_bytes, meta.size // max(1, self.settings.threads * 2)))
         count = max(1, math.ceil(meta.size / seg_size))
         seg_size = max(1, math.ceil(meta.size / min(count, 2048)))
         segments: list[Segment] = []
@@ -656,9 +747,7 @@ class DownloadTask:
 
         with self._seg_lock:
             self.segments = self._restore_or_init_segments(meta)
-        self._min_steal_bytes = max(
-            MIN_STEAL_REMAINING, self.settings.chunk_mb * 1024 * 1024 // 2
-        )
+        self._min_steal_bytes = MIN_STEAL_REMAINING
         self._max_attempts = min(
             max(1, len(candidates)) * 2,
             max(6, self.settings.retries * 2 + 2),
@@ -721,18 +810,23 @@ class DownloadTask:
             stop_gen = threading.Event()
             self._fatal_error = None
             workers_count = max(1, min(self.settings.threads, len(self.segments)))
+            lane_choices = self._lane_assignments(candidates, workers_count, for_range=True)
+            lane_count = len({c.label for c in lane_choices if c is not None})
             workers: list[threading.Thread] = []
             for idx in range(workers_count):
                 t = threading.Thread(
                     target=self._worker_loop,
-                    args=(fd, stop_gen, candidates, meta, idx),
+                    args=(fd, stop_gen, candidates, meta, idx, lane_choices[idx]),
                     daemon=True,
                     name=f"gda-w{self.id}-{idx}",
                 )
                 workers.append(t)
                 t.start()
 
-            self._set_state("running", message=f"{workers_count} 线程分片下载中")
+            self._set_state(
+                "running",
+                message=f"{workers_count} 线程在 {lane_count} 条线路间按权重混合下载",
+            )
             samples: deque[tuple[float, int]] = deque()
             samples.append((time.monotonic(), self._done_bytes()))
             last_meta_save = time.monotonic()
@@ -822,6 +916,7 @@ class DownloadTask:
         candidates: list[Candidate],
         meta: _Meta,
         worker_idx: int,
+        preferred_cand: Candidate | None = None,
     ) -> None:
         while not stop_gen.is_set() and not self._cancel.is_set() and not self._pause_req.is_set():
             seg = self._claim_or_steal()
@@ -834,7 +929,7 @@ class DownloadTask:
                 stop_gen.wait(0.1)
                 continue
             try:
-                self._download_segment(fd, seg, candidates, meta, stop_gen)
+                self._download_segment(fd, seg, candidates, meta, stop_gen, preferred_cand)
             except InterruptedError:
                 return
             except Exception as exc:
@@ -855,9 +950,10 @@ class DownloadTask:
         candidates: list[Candidate],
         meta: _Meta,
         stop_gen: threading.Event,
+        preferred_cand: Candidate | None = None,
     ) -> None:
         attempt = 0
-        cand = self._next_candidate(candidates)
+        cand = self._next_candidate(candidates, preferred_cand, for_range=True)
         while True:
             if stop_gen.is_set() or self._cancel.is_set() or self._pause_req.is_set():
                 raise InterruptedError("已暂停或取消")
@@ -962,7 +1058,8 @@ class DownloadTask:
                 is_slow = isinstance(exc, _SlowLineError)
                 self._mark_candidate_failed(cand, cooldown=18.0 if is_slow else 15.0)
                 self._rotate_candidate(candidates)
-                cand = self._next_candidate(candidates)
+                cand = self._next_candidate(candidates, for_range=True)
+                preferred_cand = None
                 if not is_slow:
                     stop_gen.wait(min(1.5, 0.2 * attempt))
             finally:
@@ -1015,6 +1112,7 @@ class DownloadTask:
             samples: deque[tuple[float, int]] = deque()
             samples.append((time.monotonic(), 0))
             last_notify = 0.0
+            slow_threshold = min(2 * 1024 * 1024, max(160 * 1024, self._top_probe_bps * 0.3))
             self._track_resp(resp, cand.label)
             try:
                 with open(self.part_path, "wb") as handle:
@@ -1031,10 +1129,21 @@ class DownloadTask:
                         while len(samples) > 2 and now - samples[0][0] > SPEED_WINDOW:
                             samples.popleft()
                         span = now - samples[0][0]
+                        inst_speed = (got - samples[0][1]) / span if span > 0.3 else 0.0
                         self.stats.done = got
                         self.stats.total = meta.size or got
-                        self.stats.speed = (got - samples[0][1]) / span if span > 0.3 else 0.0
+                        self.stats.speed = inst_speed
                         self.stats.line_label = cand.label
+                        if (
+                            span >= 3.0
+                            and got >= 512 * 1024
+                            and inst_speed < slow_threshold
+                            and len(candidates) > 1
+                            and (not meta.size or meta.size - got > 256 * 1024)
+                        ):
+                            raise _SlowLineError(
+                                f"{cand.label} 速度仅 {int(inst_speed) // 1024} KB/s，换用更快线路"
+                            )
                         if now - last_notify >= 0.25:
                             self._notify()
                             last_notify = now
@@ -1050,8 +1159,8 @@ class DownloadTask:
             return True
         except InterruptedError:
             raise
-        except Exception:
-            self._mark_candidate_failed(cand, cooldown=45.0)
+        except Exception as exc:
+            self._mark_candidate_failed(cand, cooldown=18.0 if isinstance(exc, _SlowLineError) else 45.0)
             self._rotate_candidate(candidates)
             raise
         finally:

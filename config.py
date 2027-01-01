@@ -8,7 +8,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -73,7 +73,7 @@ BANDWIDTH_PROBE_WINDOW = 1.5
 BANDWIDTH_PROBE_TIMEOUT = 3.5
 BANDWIDTH_PROBE_MAX_BYTES = 1048576
 BANDWIDTH_REF_BYTES = 20 * 1024 * 1024
-BANDWIDTH_CACHE_TTL = 180.0
+BANDWIDTH_CACHE_TTL = 60.0
 BANDWIDTH_SAMPLE_TTL = 300.0
 RESPONSE_HEAD_TIMEOUT = 30.0
 POOL = True
